@@ -17,6 +17,12 @@ name = "ov9281_experiments"
 path = "src/bin/ov9281_experiments.rs"
 harness = false
 
+# Previous streaming firmware: 5-buffer frame ring in PSRAM, whole frames handed to the application.
+[[bin]]
+name = "ov9281_psram_ring"
+path = "src/bin/ov9281_psram_ring.rs"
+harness = false
+
 [profile.release]
 opt-level = "s"
 

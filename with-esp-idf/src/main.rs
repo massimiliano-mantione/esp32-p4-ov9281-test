@@ -1,8 +1,37 @@
 //! OV9281 (1 MP global-shutter mono sensor, MIPI CSI-2) on ESP32-P4:
-//! 640x400 with 2x2 binning (whole 1280x800 array, no crop) at the highest stable frame rate.
+//! 640x400 with 2x2 binning (whole 1280x800 array, no crop) at the highest stable frame rate,
+//! processed section by section while the frame is still being received.
 //!
 //! Pipeline (no ISP processing: the ISP is only created, in bypass mode):
-//!   OV9281 --(2-lane MIPI CSI, RAW8)--> CSI controller --> DMA --> ring of PSRAM frame buffers
+//!   OV9281 --(2-lane MIPI CSI, RAW8)--> CSI controller --> DMA --> ONE frame buffer in internal RAM
+//!
+//! The buffer is split into `SECTIONS` equal parts. The driver only reports whole frames, but the
+//! sensor timing is fixed (one row every HTS = 9.1 us, VTS = 471 rows per frame, the last of the
+//! 400 image rows lands at the "frame done" interrupt), so the time at which each section of the
+//! next frame is complete is known in advance. A GPTimer alarm fires at each of those times
+//! (sections 0..SECTIONS-2; the last one is signalled by the frame-done interrupt itself) and wakes
+//! the processing task, pinned to core 1, which processes each section as soon as it is complete.
+//! The DMA keeps writing into the same buffer: section k is overwritten by the next frame once the
+//! section before it (k-1, or the last one of this frame for k = 0) is complete again, so each
+//! section must be processed within SECTIONS-1 section periods of becoming ready.
+//!
+//! More sections give lower latency (section period + processing time) AND more slack against
+//! processing jitter ((SECTIONS-1)/SECTIONS of a frame), at the cost of one timer interrupt and one
+//! task wake-up per section; they only need to be balanced with the per-section overhead and with
+//! algorithms that need rows of the following section (e.g. vertical filters).
+//!
+//! Every section is checked (`VERIFY`):
+//!   - early: right after each frame is processed (shortly after frame done, when all sections are
+//!     complete and the next frame has not reached the end of any section yet), the last cache line
+//!     of every section is overwritten with a marker; if the marker is still there when the section
+//!     is read in the next frame, the DMA had not written it yet: the section was read before it
+//!     was complete (the timing model is wrong);
+//!   - torn: the first cache line of the section is re-read after processing; if it changed, the
+//!     DMA of the next frame started overwriting the section while it was being processed;
+//!   - skipped: the processing task got to a section too late (the next frame was already
+//!     overwriting it) and did not read it.
+//! A frame with such a section is dropped: the rest of it is not processed and processing resumes
+//! with the next frame, so when processing is too slow whole frames are lost rather than all torn.
 //!
 //! Sensor mode, as measured on this board (see `src/bin/ov9281_experiments.rs`):
 //!   - The esp_cam_sensor "640x400" table reads the full 1296x816 window and sums row pairs
@@ -12,16 +41,20 @@
 //!   - Frame length VTS >= 471 lines gives valid images (VTS 470 is corrupted, <= 460 is black),
 //!     independently of exposure; exposure can be up to VTS - 10 lines without slowing frames.
 //!   The esp_cam_sensor table ships VTS 1096 (100 fps); this program overrides it.
+//!
+//! `src/bin/ov9281_psram_ring.rs` is the previous version: whole frames in a ring of PSRAM buffers.
 
+use core::cell::UnsafeCell;
 use core::ffi::{c_void, CStr};
 use core::num::NonZeroU32;
 use core::ptr;
-use core::sync::atomic::{AtomicPtr, AtomicU32, AtomicUsize, Ordering};
-use std::sync::Arc;
+use core::sync::atomic::{AtomicBool, AtomicPtr, AtomicU32, Ordering::SeqCst};
+use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
+use esp_idf_svc::hal::cpu::Core;
 use esp_idf_svc::hal::interrupt;
-use esp_idf_svc::hal::task::notification::{Notification, Notifier};
+use esp_idf_svc::hal::task::{self, thread::ThreadSpawnConfiguration};
 use esp_idf_svc::sys::{self, esp, EspError};
 
 // ---------------------------------------------------------------------------------------------
@@ -64,65 +97,195 @@ const REG_HTS: u16 = 0x380c;
 const REG_VTS: u16 = 0x380e;
 const MAX_EXPOSURE_MARGIN: u32 = 10;
 
+// ---------------------------------------------------------------------------------------------
+// Section pipeline.
+// ---------------------------------------------------------------------------------------------
+
+const FRAME_BYTES: usize = (WIDTH * HEIGHT) as usize;
+/// Number of sections the frame buffer is split into. Measured with the demo processing (sum of
+/// all pixels, ~1.6 ms of core 1 per frame), from the last pixel in memory to the frame processed:
+///   1: impossible (a whole frame must be processed within the 668 us vertical blanking)
+///   2: 802 us, 36.7% load    4: 414 us, 37.5%    8: 221 us, 38.9%    16: 124 us, 41.7%
+///   40: 67 us, 50.3% (per-section overhead: timer interrupt, task wake-up, cache maintenance)
+const SECTIONS: usize = 4;
+const SECTION_BYTES: usize = FRAME_BYTES / SECTIONS;
+/// Data cache line size for internal RAM: cache maintenance works on whole lines.
+const CACHE_LINE: usize = 64;
+const _: () = assert!(
+    FRAME_BYTES % SECTIONS == 0 && SECTION_BYTES % CACHE_LINE == 0,
+    "SECTIONS must split the 256000-byte frame into whole 64-byte cache lines (a divisor of 4000)"
+);
+
+/// A section is considered complete this many line times after its last row is due. Measured:
+/// sections are complete about 7 lines before the time predicted from the frame-done interrupt
+/// (-8 gives occasional early reads, -5 never does), so 2 leaves about 9 lines (80 us) of slack.
+const READY_MARGIN_LINES: i64 = 2;
+/// Check every section for early (incomplete) and torn (overwritten while processed) reads.
+const VERIFY: bool = true;
+/// Artificial extra processing time per section, to test what happens when processing is slow.
+const EXTRA_WORK_US: u32 = 0;
+
+const PROCESSING_CORE: Core = Core::Core1;
+const PROCESSING_PRIORITY: u8 = 20;
+
 const REPORT_EVERY: Duration = Duration::from_secs(1);
 const PREVIEW_EVERY_REPORTS: u32 = 10;
 
-// ---------------------------------------------------------------------------------------------
-// Frame ring shared with the CSI ISR callbacks.
-// ---------------------------------------------------------------------------------------------
+const S: u32 = SECTIONS as u32;
+/// Frame period in 1/16 us, from the sensor timing: VTS * 2 * HTS / 160 MHz.
+const NOMINAL_PERIOD16: i64 = VTS as i64 * HTS as i64 / 5;
+/// Alarms closer than this are not set: the section is published as ready immediately.
+const MIN_ALARM_LEAD_US: u64 = 5;
+/// Ready-time slots, indexed by section sequence number (a power of 2 so that it divides 2^32).
+const READY_SLOTS: usize = (2 * SECTIONS).next_power_of_two();
 
-/// One buffer being filled, the latest complete one, up to two held by the application, one spare:
-/// the ISR always finds a free buffer, so every frame is captured and none is overwritten while
-/// the application reads it.
-const RING: usize = 5;
-const NONE: usize = usize::MAX;
+/// Row (rounded up) at which section `k` ends.
+const fn rows_end(k: usize) -> i64 {
+    ((k + 1) * SECTION_BYTES).div_ceil(WIDTH as usize) as i64
+}
 
-static BUFS: [AtomicPtr<u8>; RING] = [const { AtomicPtr::new(ptr::null_mut()) }; RING];
-static BUF_LEN: AtomicUsize = AtomicUsize::new(0);
-static FILLING: AtomicUsize = AtomicUsize::new(NONE);
-static LATEST: AtomicUsize = AtomicUsize::new(NONE);
-static HELD: AtomicU32 = AtomicU32::new(0); // bitmask of buffers held by the application
-static SEQ: [AtomicU32; RING] = [const { AtomicU32::new(0) }; RING];
+/// Nominal time of `lines` line periods, in us.
+const fn lines_us(lines: i64) -> i64 {
+    lines * NOMINAL_PERIOD16 / VTS as i64 / 16
+}
+
+/// Time after a section becomes ready at which the next frame starts overwriting it: one frame
+/// minus one section of readout (the section before it, in the next frame) minus the margin.
+const PROCESSING_WINDOW_US: u32 =
+    (NOMINAL_PERIOD16 / 16 - lines_us(1) * SECTION_BYTES as i64 / WIDTH as i64 - lines_us(READY_MARGIN_LINES)) as u32;
+
+/// Markers (see `VERIFY`) are only written this soon after the frame-done interrupt: the next frame
+/// writes the last line of section 0 after the vertical blanking plus one section of rows.
+const MARK_WINDOW_US: u32 = lines_us(VTS as i64 - HEIGHT as i64 + rows_end(0) - 10) as u32;
+
+static FRAME_BUF: AtomicPtr<u8> = AtomicPtr::new(ptr::null_mut());
+static TIMER: AtomicPtr<sys::gptimer_t> = AtomicPtr::new(ptr::null_mut());
+static PROCESSING_TASK: AtomicPtr<c_void> = AtomicPtr::new(ptr::null_mut());
+
+/// Number of sections that are complete in memory since start (wrapping): section number `n`
+/// (counting from 0) is frame `n / SECTIONS`, section `n % SECTIONS`.
+static READY: AtomicU32 = AtomicU32::new(0);
+/// Time (us, timer clock, low 32 bits) at which each section became complete.
+static READY_AT: [AtomicU32; READY_SLOTS] = [const { AtomicU32::new(0) }; READY_SLOTS];
+
 static FRAMES: AtomicU32 = AtomicU32::new(0);
 static CSI_ERRORS: AtomicU32 = AtomicU32::new(0);
 static CSI_ERROR_FLAGS: AtomicU32 = AtomicU32::new(0);
-static NOTIFIER: AtomicPtr<Notifier> = AtomicPtr::new(ptr::null_mut());
 
-/// Called by the driver (from the ISR, and once from esp_cam_ctlr_start) for the next buffer.
+/// Schedule of the frame being received; only touched by the ISRs, inside `interrupt::free`.
+struct Schedule {
+    /// Timer count at the last frame-done interrupt.
+    last_done: u64,
+    /// Measured frame period in 1/16 us.
+    period16: i64,
+    /// Section number (as in READY) at which the frame being received starts.
+    base: u32,
+    /// Next section of the frame being received to be signalled by the timer.
+    next_k: usize,
+}
+
+impl Schedule {
+    /// Timer count at which section `k` of the frame being received is complete.
+    fn ready_at(&self, k: usize) -> u64 {
+        let rows_after = HEIGHT as i64 - rows_end(k) - READY_MARGIN_LINES;
+        let dt16 = self.period16 - rows_after * self.period16 / VTS as i64;
+        self.last_done.wrapping_add_signed(dt16 / 16)
+    }
+
+    /// Publish the sections that are already due and set the alarm for the next one.
+    fn arm(&mut self, now: u64) {
+        while self.next_k + 1 < SECTIONS {
+            let at = self.ready_at(self.next_k);
+            if at > now + MIN_ALARM_LEAD_US {
+                let cfg = sys::gptimer_alarm_config_t { alarm_count: at, reload_count: 0, flags: Default::default() };
+                unsafe { sys::gptimer_set_alarm_action(TIMER.load(SeqCst), &cfg) };
+                return;
+            }
+            publish(self.base.wrapping_add(self.next_k as u32 + 1), at);
+            self.next_k += 1;
+        }
+    }
+}
+
+struct IsrCell<T>(UnsafeCell<T>);
+unsafe impl<T> Sync for IsrCell<T> {}
+
+static SCHEDULE: IsrCell<Schedule> =
+    IsrCell(UnsafeCell::new(Schedule { last_done: 0, period16: NOMINAL_PERIOD16, base: 0, next_k: SECTIONS }));
+
+/// Mark sections up to `ready` (a READY count) as complete, the last one at time `at`.
+fn publish(ready: u32, at: u64) {
+    READY_AT[ready.wrapping_sub(1) as usize % READY_SLOTS].store(at as u32, SeqCst);
+    if ready.wrapping_sub(READY.load(SeqCst)) as i32 > 0 {
+        READY.store(ready, SeqCst);
+    }
+}
+
+fn timer_now() -> u64 {
+    let mut count = 0;
+    unsafe { sys::gptimer_get_raw_count(TIMER.load(SeqCst), &mut count) };
+    count
+}
+
+fn wake_processing() -> bool {
+    let t = PROCESSING_TASK.load(SeqCst);
+    if t.is_null() {
+        return false;
+    }
+    unsafe { task::notify(t as sys::TaskHandle_t, NonZeroU32::new(1).unwrap()).1 }
+}
+
+/// CSI driver: buffer for the next frame (from the ISR, and once from esp_cam_ctlr_start).
 unsafe extern "C" fn on_get_new_trans(
     _handle: sys::esp_cam_ctlr_handle_t,
     trans: *mut sys::esp_cam_ctlr_trans_t,
     _user_data: *mut c_void,
 ) -> bool {
-    let cur = FILLING.load(Ordering::SeqCst); // buffer that just completed (or NONE at start)
-    let latest = LATEST.load(Ordering::SeqCst);
-    let held = HELD.load(Ordering::SeqCst);
-    if let Some(i) = (0..RING).find(|&i| i != cur && i != latest && held & (1 << i) == 0) {
-        FILLING.store(i, Ordering::SeqCst);
-        (*trans).buffer = BUFS[i].load(Ordering::SeqCst) as *mut c_void;
-        (*trans).buflen = BUF_LEN.load(Ordering::SeqCst);
-    }
-    // else: leave trans empty, the driver falls back to its internal backup buffer.
+    (*trans).buffer = FRAME_BUF.load(SeqCst) as *mut c_void;
+    (*trans).buflen = FRAME_BYTES;
     false
 }
 
+/// CSI driver: the last row of a frame is in memory (the DMA already restarted on the same buffer).
 unsafe extern "C" fn on_trans_finished(
     _handle: sys::esp_cam_ctlr_handle_t,
-    trans: *mut sys::esp_cam_ctlr_trans_t,
+    _trans: *mut sys::esp_cam_ctlr_trans_t,
     _user_data: *mut c_void,
 ) -> bool {
-    let buf = (*trans).buffer as *mut u8;
-    let n = FRAMES.fetch_add(1, Ordering::SeqCst) + 1;
-    if let Some(i) = (0..RING).find(|&i| BUFS[i].load(Ordering::SeqCst) == buf) {
-        SEQ[i].store(n, Ordering::SeqCst);
-        LATEST.store(i, Ordering::SeqCst);
-    }
-    let notifier = NOTIFIER.load(Ordering::SeqCst);
-    if !notifier.is_null() {
-        let (_, woken) = (*notifier).notify(NonZeroU32::new(1).unwrap());
-        return woken;
-    }
-    false
+    FRAMES.fetch_add(1, SeqCst);
+    let now = timer_now();
+    interrupt::free(|| {
+        let s = &mut *SCHEDULE.0.get();
+        // Track the real frame period (crystal tolerance), ignoring dropped or extra frames.
+        let dt16 = now.wrapping_sub(s.last_done) as i64 * 16;
+        if s.last_done != 0 && (dt16 - NOMINAL_PERIOD16).abs() < NOMINAL_PERIOD16 / 8 {
+            s.period16 += (dt16 - s.period16) / 16;
+        }
+        s.last_done = now;
+        s.base = s.base.wrapping_add(S);
+        publish(s.base, now);
+        s.next_k = 0;
+        s.arm(now);
+    });
+    wake_processing()
+}
+
+/// GPTimer: a section of the frame being received is complete.
+unsafe extern "C" fn on_alarm(
+    _timer: sys::gptimer_handle_t,
+    _edata: *const sys::gptimer_alarm_event_data_t,
+    _user_ctx: *mut c_void,
+) -> bool {
+    let now = timer_now();
+    interrupt::free(|| {
+        let s = &mut *SCHEDULE.0.get();
+        if s.next_k + 1 < SECTIONS {
+            publish(s.base.wrapping_add(s.next_k as u32 + 1), s.ready_at(s.next_k));
+            s.next_k += 1;
+            s.arm(now);
+        }
+    });
+    wake_processing()
 }
 
 unsafe extern "C" fn on_error(
@@ -130,41 +293,248 @@ unsafe extern "C" fn on_error(
     edata: *const sys::esp_cam_ctlr_error_event_data_t,
     _user_data: *mut c_void,
 ) -> bool {
-    CSI_ERRORS.fetch_add(1, Ordering::Relaxed);
+    CSI_ERRORS.fetch_add(1, SeqCst);
     if !edata.is_null() {
-        CSI_ERROR_FLAGS.fetch_or((*edata).csi_host_err_evts, Ordering::Relaxed);
+        CSI_ERROR_FLAGS.fetch_or((*edata).csi_host_err_evts, SeqCst);
     }
     false
 }
 
-/// A complete frame, held by the application until dropped.
-struct Frame {
-    index: usize,
-    seq: u32,
+// ---------------------------------------------------------------------------------------------
+// Processing task.
+// ---------------------------------------------------------------------------------------------
+
+// Statistics for the report, reset at every report (`swap(0)`).
+static PROCESSED: AtomicU32 = AtomicU32::new(0); // complete frames processed
+static INCOMPLETE: AtomicU32 = AtomicU32::new(0); // frames dropped: a section was skipped, early or torn
+static BAD: AtomicU32 = AtomicU32::new(0); // complete frames failing the brightness check
+static SKIPPED: AtomicU32 = AtomicU32::new(0);
+static EARLY: AtomicU32 = AtomicU32::new(0);
+static TORN: AtomicU32 = AtomicU32::new(0);
+static WAKE_MAX: AtomicU32 = AtomicU32::new(0); // section ready -> processing starts, us
+static LATENCY_MAX: AtomicU32 = AtomicU32::new(0); // section ready -> processed, us
+static LATENCY_SUM: AtomicU32 = AtomicU32::new(0);
+static LATENCY_N: AtomicU32 = AtomicU32::new(0);
+static FRAME_LATENCY_MAX: AtomicU32 = AtomicU32::new(0); // last pixel in memory -> frame processed
+static FRAME_LATENCY_SUM: AtomicU32 = AtomicU32::new(0);
+static FRAME_LATENCY_N: AtomicU32 = AtomicU32::new(0);
+static BUSY_US: AtomicU32 = AtomicU32::new(0);
+static MEAN_BITS: AtomicU32 = AtomicU32::new(0);
+
+const PREVIEW_COLS: usize = 64;
+const PREVIEW_ROWS: usize = 24;
+static PREVIEW_WANTED: AtomicBool = AtomicBool::new(false);
+static PREVIEW: Mutex<Option<[u8; PREVIEW_COLS * PREVIEW_ROWS]>> = Mutex::new(None);
+
+const MSYNC_M2C: i32 = 1 << 3; // ESP_CACHE_MSYNC_FLAG_DIR_M2C: invalidate, next reads come from memory
+const MSYNC_C2M_INVALIDATE: i32 = (1 << 2) | (1 << 0); // write back, then invalidate
+
+fn msync(addr: *mut u8, len: usize, flags: i32) {
+    let r = unsafe { sys::esp_cache_msync(addr as *mut c_void, len, flags as _) };
+    debug_assert_eq!(r, sys::ESP_OK);
 }
 
-impl Frame {
-    /// Take the latest complete frame (the ISR will not reuse its buffer until it is dropped).
-    fn latest() -> Option<Self> {
-        interrupt::free(|| {
-            let l = LATEST.load(Ordering::SeqCst);
-            if l == NONE {
-                return None;
+fn now_us() -> u32 {
+    timer_now() as u32
+}
+
+/// Marker written into the last cache line of a processed section (see `VERIFY`).
+fn marker(k: usize) -> [u8; CACHE_LINE] {
+    core::array::from_fn(|i| (i as u8).wrapping_mul(29) ^ 0xa5 ^ k as u8)
+}
+
+fn read_line(p: *const u8) -> [u8; CACHE_LINE] {
+    core::array::from_fn(|i| unsafe { ptr::read_volatile(p.add(i)) })
+}
+
+/// Results accumulated over the sections of one frame.
+struct FrameState {
+    complete: bool,
+    sum: u64,
+    want_preview: bool,
+    preview: [u8; PREVIEW_COLS * PREVIEW_ROWS],
+    /// Running brightness reference of good frames (for the health check).
+    reference: Option<f32>,
+}
+
+impl FrameState {
+    fn start(&mut self) {
+        self.complete = true;
+        self.sum = 0;
+        self.want_preview = PREVIEW_WANTED.load(SeqCst);
+    }
+
+    /// The application's per-section work: here, sum of all pixels and preview sampling.
+    fn process(&mut self, k: usize, pixels: &[u8]) {
+        self.sum += sum_bytes(pixels);
+        if self.want_preview {
+            let base = k * SECTION_BYTES;
+            for r in 0..PREVIEW_ROWS {
+                let y = r * HEIGHT as usize / PREVIEW_ROWS + HEIGHT as usize / (2 * PREVIEW_ROWS);
+                for c in 0..PREVIEW_COLS {
+                    let x = c * WIDTH as usize / PREVIEW_COLS + WIDTH as usize / (2 * PREVIEW_COLS);
+                    if let Some(&p) = (y * WIDTH as usize + x).checked_sub(base).and_then(|o| pixels.get(o)) {
+                        self.preview[r * PREVIEW_COLS + c] = p;
+                    }
+                }
             }
-            HELD.fetch_or(1 << l, Ordering::SeqCst);
-            Some(Frame { index: l, seq: SEQ[l].load(Ordering::SeqCst) })
-        })
+        }
     }
 
-    fn pixels(&self) -> &[u8] {
-        // The driver invalidated the cache for this buffer when the DMA completed.
-        unsafe { core::slice::from_raw_parts(BUFS[self.index].load(Ordering::SeqCst), (WIDTH * HEIGHT) as usize) }
+    fn finish(&mut self) {
+        // Health check for a static scene: a frame whose mean differs by more than 25% of the signal
+        // (and more than 4 DN) from the reference is bad.
+        let mean = self.sum as f32 / FRAME_BYTES as f32;
+        match self.reference {
+            Some(r) if (mean - r).abs() > (0.25 * (r - 16.0)).max(4.0) => {
+                BAD.fetch_add(1, SeqCst);
+            }
+            Some(r) => self.reference = Some(0.9 * r + 0.1 * mean),
+            None => self.reference = Some(mean),
+        }
+        PROCESSED.fetch_add(1, SeqCst);
+        MEAN_BITS.store(mean.to_bits(), SeqCst);
+        if self.want_preview {
+            if let Ok(mut p) = PREVIEW.try_lock() {
+                *p = Some(self.preview);
+                PREVIEW_WANTED.store(false, SeqCst);
+            }
+        }
     }
 }
 
-impl Drop for Frame {
-    fn drop(&mut self) {
-        HELD.fetch_and(!(1 << self.index), Ordering::SeqCst);
+/// Sum of all bytes (4 bytes per load, two 16-bit lanes per 32-bit accumulator).
+fn sum_bytes(px: &[u8]) -> u64 {
+    let (head, words, tail) = unsafe { px.align_to::<u32>() };
+    let mut total: u64 = head.iter().chain(tail).map(|&b| b as u64).sum();
+    // 128 words add at most 128 * 2 * 255 = 65280 per lane: no carry into the other lane.
+    for chunk in words.chunks(128) {
+        let acc = chunk.iter().fold(0u32, |a, &w| a + (w & 0x00ff_00ff) + ((w >> 8) & 0x00ff_00ff));
+        total += ((acc & 0xffff) + (acc >> 16)) as u64;
+    }
+    total
+}
+
+/// Write the marker into the last cache line of every section. Only valid between the moment all
+/// sections are complete (frame done) and the moment the next frame reaches the end of section 0.
+fn mark_sections(frame_done_at: u32) {
+    if now_us().wrapping_sub(frame_done_at) >= MARK_WINDOW_US {
+        return; // too late: the next frame may already be writing the last line of section 0
+    }
+    let buf = FRAME_BUF.load(SeqCst);
+    for k in 0..SECTIONS {
+        let last_line = unsafe { buf.add((k + 1) * SECTION_BYTES - CACHE_LINE) };
+        for (i, b) in marker(k).into_iter().enumerate() {
+            unsafe { ptr::write_volatile(last_line.add(i), b) };
+        }
+        msync(last_line, CACHE_LINE, MSYNC_C2M_INVALIDATE);
+    }
+}
+
+fn process_section(k: usize, ready_at: u32, frame: &mut FrameState) {
+    let start = now_us();
+    let wake = start.wrapping_sub(ready_at);
+    WAKE_MAX.fetch_max(wake, SeqCst);
+    if wake >= PROCESSING_WINDOW_US {
+        // Too late: the next frame is already overwriting this section.
+        SKIPPED.fetch_add(1, SeqCst);
+        frame.complete = false;
+        return;
+    }
+
+    let section = unsafe { FRAME_BUF.load(SeqCst).add(k * SECTION_BYTES) };
+    // Lines of this section may still be cached from the previous frame (or prefetched): drop them.
+    msync(section, SECTION_BYTES, MSYNC_M2C);
+
+    let first_line = if VERIFY {
+        // The last section is signalled by the frame-done interrupt itself: nothing to check.
+        if k < SECTIONS - 1 && read_line(unsafe { section.add(SECTION_BYTES - CACHE_LINE) }) == marker(k) {
+            EARLY.fetch_add(1, SeqCst);
+            frame.complete = false;
+        }
+        read_line(section)
+    } else {
+        [0; CACHE_LINE]
+    };
+
+    frame.process(k, unsafe { core::slice::from_raw_parts(section, SECTION_BYTES) });
+    if EXTRA_WORK_US > 0 {
+        while now_us().wrapping_sub(start) < EXTRA_WORK_US {}
+    }
+
+    if VERIFY {
+        msync(section, CACHE_LINE, MSYNC_M2C);
+        if read_line(section) != first_line {
+            TORN.fetch_add(1, SeqCst);
+            frame.complete = false;
+        }
+    }
+
+    let end = now_us();
+    let latency = end.wrapping_sub(ready_at);
+    LATENCY_MAX.fetch_max(latency, SeqCst);
+    LATENCY_SUM.fetch_add(latency, SeqCst);
+    LATENCY_N.fetch_add(1, SeqCst);
+    if k == SECTIONS - 1 {
+        FRAME_LATENCY_MAX.fetch_max(latency, SeqCst);
+        FRAME_LATENCY_SUM.fetch_add(latency, SeqCst);
+        FRAME_LATENCY_N.fetch_add(1, SeqCst);
+    }
+    BUSY_US.fetch_add(end.wrapping_sub(start), SeqCst);
+}
+
+fn processing_task() {
+    PROCESSING_TASK.store(unsafe { sys::xTaskGetCurrentTaskHandle() } as *mut c_void, SeqCst);
+    let mut frame = FrameState {
+        complete: false,
+        sum: 0,
+        want_preview: false,
+        preview: [0; PREVIEW_COLS * PREVIEW_ROWS],
+        reference: None,
+    };
+    // Next section to process (number as in READY, not wrapping); starts at the first frame boundary.
+    let mut next: Option<u64> = None;
+    loop {
+        task::wait_notification(100);
+        loop {
+            let ready = READY.load(SeqCst);
+            if ready == 0 {
+                break;
+            }
+            let n = *next.get_or_insert((ready as u64).next_multiple_of(SECTIONS as u64));
+            let ahead = ready.wrapping_sub(n as u32) as i32;
+            if ahead <= 0 {
+                break;
+            }
+            let k = (n % SECTIONS as u64) as usize;
+            if k == 0 {
+                frame.start();
+            }
+            let ready_at = READY_AT[n as usize % READY_SLOTS].load(SeqCst);
+            if ahead as usize > SECTIONS {
+                // This section is already complete again in the next frame (the exact limit,
+                // which also accounts for the vertical blanking, is checked in process_section).
+                SKIPPED.fetch_add(1, SeqCst);
+                frame.complete = false;
+            } else {
+                process_section(k, ready_at, &mut frame);
+            }
+            if !frame.complete {
+                // Drop the rest of this frame and resynchronise on the first section of the next
+                // one: when processing is too slow, whole frames are dropped instead of every
+                // frame being torn.
+                INCOMPLETE.fetch_add(1, SeqCst);
+                next = Some(n - k as u64 + SECTIONS as u64);
+                continue;
+            }
+            if k == SECTIONS - 1 {
+                if VERIFY && ahead == 1 {
+                    mark_sections(ready_at);
+                }
+                frame.finish();
+            }
+            next = Some(n + 1);
+        }
     }
 }
 
@@ -216,6 +586,21 @@ fn main() {
 }
 
 fn run() -> Result<(), EspError> {
+    // ---- Frame buffer (first, while internal RAM is not fragmented) ---------------------------
+    let caps = sys::MALLOC_CAP_INTERNAL | sys::MALLOC_CAP_DMA | sys::MALLOC_CAP_CACHE_ALIGNED;
+    let largest = || unsafe { sys::heap_caps_get_largest_free_block(sys::MALLOC_CAP_INTERNAL | sys::MALLOC_CAP_DMA) };
+    let before = largest();
+    let buf = unsafe { sys::heap_caps_calloc(1, FRAME_BYTES, caps) } as *mut u8;
+    if buf.is_null() {
+        log::error!("cannot allocate the {FRAME_BYTES}-byte frame buffer in internal RAM (largest block {before})");
+        return Err(EspError::from_infallible::<{ sys::ESP_ERR_NO_MEM }>());
+    }
+    FRAME_BUF.store(buf, SeqCst);
+    log::info!(
+        "frame buffer {buf:p} in internal RAM ({FRAME_BYTES} B; largest free block was {before} B, now {} B)",
+        largest()
+    );
+
     // ---- MIPI PHY power ---------------------------------------------------------------------
     let mut ldo: sys::esp_ldo_channel_handle_t = ptr::null_mut();
     let ldo_cfg = sys::esp_ldo_channel_config_t {
@@ -297,33 +682,54 @@ fn run() -> Result<(), EspError> {
     sensor.write(REG_GAIN, GAIN)?;
 
     let line_us = 2.0 * HTS as f32 / 160.0;
+    let frame_us = line_us * VTS as f32;
     log::info!(
         "{WIDTH}x{HEIGHT} 2x2 binned, HTS {HTS} VTS {VTS}: line {line_us:.2} us, frame {:.3} ms ({:.1} fps), \
          exposure {exposure} lines ({:.2} ms), gain 0x{GAIN:02x}",
-        line_us * VTS as f32 / 1000.0,
-        1e6 / (line_us * VTS as f32),
+        frame_us / 1000.0,
+        1e6 / frame_us,
         line_us * exposure as f32 / 1000.0
     );
+    log::info!(
+        "{SECTIONS} sections of {SECTION_BYTES} B ({:.1} rows, {:.0} us of readout each); \
+         each must be processed within {PROCESSING_WINDOW_US} us of becoming ready",
+        SECTION_BYTES as f32 / WIDTH as f32,
+        SECTION_BYTES as f32 / WIDTH as f32 * line_us,
+    );
 
-    // ---- Frame ring ---------------------------------------------------------------------------
-    // Cache-line aligned start and length: the driver does cache maintenance on whole buffers
-    // from its ISR and asserts on misalignment.
-    let caps = sys::MALLOC_CAP_SPIRAM | sys::MALLOC_CAP_DMA | sys::MALLOC_CAP_CACHE_ALIGNED;
-    let line = sys::CONFIG_CACHE_L2_CACHE_LINE_SIZE as usize;
-    let len = ((WIDTH * HEIGHT) as usize).div_ceil(line) * line;
-    for b in &BUFS {
-        let p = unsafe { sys::heap_caps_calloc(1, len, caps) } as *mut u8;
-        if p.is_null() {
-            log::error!("cannot allocate frame buffers in PSRAM");
-            return Err(EspError::from_infallible::<{ sys::ESP_ERR_NO_MEM }>());
-        }
-        b.store(p, Ordering::SeqCst);
+    // ---- Section timer (1 MHz, also the time base of the pipeline) ----------------------------
+    let timer_cfg = sys::gptimer_config_t {
+        clk_src: sys::soc_periph_gptimer_clk_src_t_GPTIMER_CLK_SRC_DEFAULT,
+        direction: sys::gptimer_count_direction_t_GPTIMER_COUNT_UP,
+        resolution_hz: 1_000_000,
+        intr_priority: 0,
+        flags: Default::default(),
+    };
+    let mut timer: sys::gptimer_handle_t = ptr::null_mut();
+    esp!(unsafe { sys::gptimer_new_timer(&timer_cfg, &mut timer) })?;
+    TIMER.store(timer, SeqCst);
+    let timer_cbs = sys::gptimer_event_callbacks_t { on_alarm: Some(on_alarm) };
+    esp!(unsafe { sys::gptimer_register_event_callbacks(timer, &timer_cbs, ptr::null_mut()) })?;
+    esp!(unsafe { sys::gptimer_enable(timer) })?;
+    esp!(unsafe { sys::gptimer_start(timer) })?;
+
+    // ---- Processing task on the other core ---------------------------------------------------
+    ThreadSpawnConfiguration {
+        name: Some(c"pipeline"),
+        stack_size: 8192,
+        priority: PROCESSING_PRIORITY,
+        pin_to_core: Some(PROCESSING_CORE),
+        ..Default::default()
     }
-    BUF_LEN.store(len, Ordering::SeqCst);
-
-    let notification = Notification::new();
-    // The notifier must outlive the ISR callbacks: leak it (it lives as long as the program).
-    NOTIFIER.store(Arc::into_raw(notification.notifier()) as *mut Notifier, Ordering::SeqCst);
+    .set()?;
+    std::thread::Builder::new()
+        .stack_size(8192)
+        .spawn(processing_task)
+        .expect("cannot spawn the processing task");
+    ThreadSpawnConfiguration::default().set()?;
+    while PROCESSING_TASK.load(SeqCst).is_null() {
+        std::thread::sleep(Duration::from_millis(1));
+    }
 
     // ---- CSI receiver + ISP bypass ------------------------------------------------------------
     let mipi = unsafe { fmt.__bindgen_anon_1.mipi_info };
@@ -373,77 +779,70 @@ fn run() -> Result<(), EspError> {
     esp!(unsafe { sys::esp_cam_ctlr_start(cam) })?;
     sensor.stream(true)?;
 
-    // Per-frame health check: a frame whose mean differs by more than 25% of the signal (and more
-    // than 4 DN) from a running reference of good frames is counted as bad. Meant for a static scene.
-    let mut last_seq = 0;
-    let mut reference: Option<f32> = None;
-    let (mut checked, mut bad, mut mean_sum) = (0u32, 0u32, 0f32);
-    let (mut total_checked, mut total_bad) = (0u64, 0u64);
+    report_loop()
+}
+
+/// Once a second: frame rate, processing results, pipeline health and latency.
+fn report_loop() -> ! {
     let mut reports = 0u32;
+    let (mut total_incomplete, mut total_skipped, mut total_early, mut total_torn, mut total_bad) = (0, 0, 0, 0, 0);
     let mut window_start = Instant::now();
-    let mut window_frames = FRAMES.load(Ordering::SeqCst);
-
+    let mut window_frames = FRAMES.load(SeqCst);
     loop {
-        notification.wait(100);
-        if let Some(frame) = Frame::latest() {
-            if frame.seq != last_seq {
-                last_seq = frame.seq;
-                let px = frame.pixels();
-                let (sum, n) = px.iter().step_by(97).fold((0u32, 0u32), |(s, n), &p| (s + p as u32, n + 1));
-                let mean = sum as f32 / n as f32;
-                match reference {
-                    Some(r) if (mean - r).abs() > (0.25 * (r - 16.0)).max(4.0) => bad += 1,
-                    // Good frame: track slow scene changes.
-                    Some(r) => reference = Some(0.9 * r + 0.1 * mean),
-                    None => reference = Some(mean),
-                }
-                checked += 1;
-                mean_sum += mean;
-            }
-        }
-
-        // Sample time and frame count together, and start the next window from that same instant,
-        // so the time spent logging below is not lost from the frame-rate measurement.
+        std::thread::sleep(REPORT_EVERY.saturating_sub(window_start.elapsed()));
         let now = Instant::now();
-        if now - window_start >= REPORT_EVERY {
-            let frames = FRAMES.load(Ordering::SeqCst);
-            let fps = (frames - window_frames) as f32 / (now - window_start).as_secs_f32();
-            total_checked += checked as u64;
-            total_bad += bad as u64;
-            log::info!(
-                "{fps:6.1} fps | frames {frames} | checked {checked} (bad {bad}, total bad {total_bad}/{total_checked}) | \
-                 mean {:.1} | CSI errors {} (0x{:x})",
-                mean_sum / checked.max(1) as f32,
-                CSI_ERRORS.load(Ordering::Relaxed),
-                CSI_ERROR_FLAGS.load(Ordering::Relaxed)
-            );
-            reports += 1;
-            if reports % PREVIEW_EVERY_REPORTS == 0 {
-                if let Some(frame) = Frame::latest() {
-                    print_preview(frame.pixels(), WIDTH as usize, HEIGHT as usize);
-                }
-            }
-            (checked, bad, mean_sum) = (0, 0, 0.0);
-            window_start = now;
-            window_frames = frames;
+        let frames = FRAMES.load(SeqCst);
+        let elapsed_us = (now - window_start).as_micros() as f32;
+        let fps = (frames - window_frames) as f32 * 1e6 / elapsed_us;
+        let processed = PROCESSED.swap(0, SeqCst);
+        let incomplete = INCOMPLETE.swap(0, SeqCst);
+        let bad = BAD.swap(0, SeqCst);
+        let skipped = SKIPPED.swap(0, SeqCst);
+        let early = EARLY.swap(0, SeqCst);
+        let torn = TORN.swap(0, SeqCst);
+        let latency_n = LATENCY_N.swap(0, SeqCst).max(1);
+        let latency_avg = LATENCY_SUM.swap(0, SeqCst) / latency_n;
+        let frame_latency_avg = FRAME_LATENCY_SUM.swap(0, SeqCst) / FRAME_LATENCY_N.swap(0, SeqCst).max(1);
+        let busy = BUSY_US.swap(0, SeqCst) as f32 / elapsed_us * 100.0;
+        (total_incomplete, total_skipped, total_early, total_torn, total_bad) = (
+            total_incomplete + incomplete,
+            total_skipped + skipped,
+            total_early + early,
+            total_torn + torn,
+            total_bad + bad,
+        );
+        log::info!(
+            "{fps:6.1} fps | processed {processed}, dropped {incomplete} ({total_incomplete}), bad {bad} ({total_bad}) | \
+             sections skipped {skipped} ({total_skipped}), early {early} ({total_early}), torn {torn} ({total_torn}) | \
+             latency us: wake max {}, section avg {latency_avg} max {}, frame avg {frame_latency_avg} max {} | \
+             load {busy:.1}% | mean {:.1} | CSI errors {} (0x{:x})",
+            WAKE_MAX.swap(0, SeqCst),
+            LATENCY_MAX.swap(0, SeqCst),
+            FRAME_LATENCY_MAX.swap(0, SeqCst),
+            f32::from_bits(MEAN_BITS.load(SeqCst)),
+            CSI_ERRORS.load(SeqCst),
+            CSI_ERROR_FLAGS.load(SeqCst)
+        );
+        window_start = now;
+        window_frames = frames;
+
+        reports += 1;
+        if reports % PREVIEW_EVERY_REPORTS == 0 {
+            PREVIEW_WANTED.store(true, SeqCst);
+        }
+        if let Some(p) = PREVIEW.lock().unwrap().take() {
+            print_preview(&p);
         }
     }
 }
 
 /// Low-resolution ASCII rendering of the frame, for checking focus/exposure over a serial console.
-fn print_preview(frame: &[u8], width: usize, height: usize) {
-    const COLS: usize = 64;
-    const ROWS: usize = 24;
+fn print_preview(samples: &[u8; PREVIEW_COLS * PREVIEW_ROWS]) {
     const RAMP: &[u8] = b" .:-=+*#%@";
-    let mut out = String::with_capacity((COLS + 1) * ROWS + 1);
+    let mut out = String::with_capacity((PREVIEW_COLS + 1) * PREVIEW_ROWS + 1);
     out.push('\n');
-    for r in 0..ROWS {
-        let y = r * height / ROWS + height / (2 * ROWS);
-        for c in 0..COLS {
-            let x = c * width / COLS + width / (2 * COLS);
-            let p = frame[y * width + x] as usize;
-            out.push(RAMP[p * (RAMP.len() - 1) / 255] as char);
-        }
+    for row in samples.chunks(PREVIEW_COLS) {
+        out.extend(row.iter().map(|&p| RAMP[p as usize * (RAMP.len() - 1) / 255] as char));
         out.push('\n');
     }
     log::info!("preview:{out}");
