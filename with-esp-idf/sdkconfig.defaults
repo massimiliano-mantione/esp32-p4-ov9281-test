@@ -16,3 +16,20 @@ CONFIG_PTHREAD_TASK_STACK_SIZE_DEFAULT=4096
 # and causes "Illegal instruction" crashes at boot.
 CONFIG_ESP32P4_SELECTS_REV_LESS_V3=y
 CONFIG_ESP32P4_REV_MIN_100=y
+
+# PSRAM: the CSI driver keeps its frame buffers (including its internal backup buffer) in PSRAM.
+CONFIG_SPIRAM=y
+CONFIG_SPIRAM_SPEED_200M=y
+
+# OV9281 MIPI CSI sensor driver (espressif/esp_cam_sensor).
+# The application calls ov9281_detect() directly, so the linker-section auto-detect is not needed.
+CONFIG_CAMERA_OV9281=y
+# CONFIG_CAMERA_OV9281_AUTO_DETECT_MIPI_INTERFACE_SENSOR is not set
+CONFIG_CAMERA_OV9281_MIPI_RAW8_640X400_100FPS=y
+CONFIG_CAMERA_OV9281_MIPI_RAW8_1280X720_50FPS=y
+CONFIG_CAMERA_OV9281_MIPI_DEFAULT_FMT_RAW8_1280X720_50FPS=y
+
+# esp-idf-hal's (unused) I2C wrapper references the legacy I2C driver, which drags the legacy
+# driver's startup conflict check into the image; the camera uses the new i2c_master driver, so
+# that check aborts at boot although no legacy I2C code is ever called. Skip it.
+CONFIG_I2C_SKIP_LEGACY_CONFLICT_CHECK=y

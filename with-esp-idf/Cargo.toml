@@ -29,3 +29,8 @@ embassy-time = { version = "0.5", features = ["generic-queue-8"] }
 
 [build-dependencies]
 embuild = "0.33.5"
+
+# Espressif camera sensor drivers (includes OV9281), from the ESP component registry.
+[[package.metadata.esp-idf-sys.extra_components]]
+remote_component = { name = "espressif/esp_cam_sensor", version = "2.7.*" }
+bindings_header = "src/cam_bindings.h"
