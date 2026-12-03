@@ -1,118 +1,222 @@
-//! OV9281 (1 MP global-shutter mono sensor, MIPI CSI-2) bring-up on ESP32-P4.
+//! OV9281 (1 MP global-shutter mono sensor, MIPI CSI-2) on ESP32-P4:
+//! 640x400 with 2x2 binning (whole 1280x800 array, no crop) at the highest stable frame rate.
 //!
-//! Pipeline:
-//!   OV9281 --(2-lane MIPI CSI, RAW8)--> CSI controller --> ISP (bypassed) --> DMA --> PSRAM frame buffer
+//! Pipeline (no ISP processing: the ISP is only created, in bypass mode):
+//!   OV9281 --(2-lane MIPI CSI, RAW8)--> CSI controller --> DMA --> ring of PSRAM frame buffers
 //!
-//! The sensor itself is driven by Espressif's `esp_cam_sensor` component (`ov9281_detect`, see
-//! Cargo.toml / sdkconfig.defaults); this file only wires up power, SCCB, the CSI receiver and
-//! the frame loop, then logs frame rate, pixel statistics and an ASCII preview.
+//! Sensor mode, as measured on this board (see `src/bin/ov9281_experiments.rs`):
+//!   - The esp_cam_sensor "640x400" table reads the full 1296x816 window and sums row pairs
+//!     (signal x2, noise x sqrt 2) and averages column pairs (0x3821 bit 0, noise / sqrt 2):
+//!     true 2x2 binning, 2x the SNR of full resolution.
+//!   - Line time is fixed at HTS 728 (9.1 us): every shorter HTS corrupts or kills the stream.
+//!   - Frame length VTS >= 471 lines gives valid images (VTS 470 is corrupted, <= 460 is black),
+//!     independently of exposure; exposure can be up to VTS - 10 lines without slowing frames.
+//!   The esp_cam_sensor table ships VTS 1096 (100 fps); this program overrides it.
 
 use core::ffi::{c_void, CStr};
 use core::num::NonZeroU32;
 use core::ptr;
-use core::sync::atomic::{AtomicU32, Ordering};
+use core::sync::atomic::{AtomicPtr, AtomicU32, AtomicUsize, Ordering};
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
+use esp_idf_svc::hal::interrupt;
 use esp_idf_svc::hal::task::notification::{Notification, Notifier};
 use esp_idf_svc::sys::{self, esp, EspError};
 
 // ---------------------------------------------------------------------------------------------
-// Board configuration. Defaults match the ESP32-P4-Function-EV-Board and the boards that copy
-// its CSI connector wiring (e.g. Waveshare ESP32-P4-NANO): SCCB on GPIO7/8, MIPI PHY on LDO3.
+// Board configuration (ESP32-P4-Function-EV-Board style CSI connector wiring).
 // ---------------------------------------------------------------------------------------------
 
-/// SCCB (I2C) pins of the camera connector.
 const SCCB_SDA_GPIO: i32 = 7;
 const SCCB_SCL_GPIO: i32 = 8;
-const SCCB_FREQ_HZ: u32 = 100_000;
-/// 7-bit addresses the OV9281 can answer on (SID high = 0x60, SID low = 0x10; 0x70 is the
-/// programmable default of register 0x302B). The first one that ACKs is used.
+const SCCB_FREQ_HZ: u32 = 400_000;
+/// 7-bit addresses the OV9281 can answer on; the first one that ACKs is used.
 const SCCB_CANDIDATE_ADDRS: [u16; 3] = [0x60, 0x70, 0x10];
-
-/// Optional sensor control pins; -1 when not wired (most RPi-style OV9281 modules have their own
-/// 24 MHz oscillator and power the sensor as soon as 3.3 V is present).
 const SENSOR_RESET_GPIO: i32 = -1;
 const SENSOR_PWDN_GPIO: i32 = -1;
 const SENSOR_XCLK_GPIO: i32 = -1;
-
-/// On-chip LDO channel and voltage feeding the MIPI CSI/DSI PHY.
 const MIPI_PHY_LDO_CHAN: i32 = 3;
 const MIPI_PHY_LDO_MV: i32 = 2500;
-
-/// Sensor mode, as named by the esp_cam_sensor OV9281 driver. Available:
-///   "MIPI_2lane_24Minput_RAW8_1280x720_50fps"
-///   "MIPI_2lane_24Minput_RAW8_640x400_100fps"
-const SENSOR_FORMAT: &str = "MIPI_2lane_24Minput_RAW8_1280x720_50fps";
-
-/// Enable the sensor's built-in test pattern (useful to validate the CSI link with no optics).
-const TEST_PATTERN: bool = false;
-
-/// ISP clock; the ISP is bypassed but its input stage still runs.
 const ISP_CLK_HZ: u32 = 80_000_000;
 
-/// Statistics / preview cadence.
-const STATS_EVERY_FRAMES: u32 = 50;
-const PREVIEW_EVERY_FRAMES: u32 = 250;
-const FRAME_TIMEOUT_MS: u32 = 1000;
-
+// ---------------------------------------------------------------------------------------------
+// Sensor mode.
 // ---------------------------------------------------------------------------------------------
 
-/// Shared with the CSI driver's ISR callbacks.
-struct CamCtx {
-    frame_done: Arc<Notifier>,
-    csi_errors: AtomicU32,
-    csi_error_flags: AtomicU32,
+const BASE_FORMAT: &str = "MIPI_2lane_24Minput_RAW8_640x400_100fps";
+const WIDTH: u32 = 640;
+const HEIGHT: u32 = 400;
+
+/// Line length (register units: 2 pixel clocks at 160 MHz -> 9.1 us). Do not lower.
+const HTS: u16 = 728;
+/// Frame length in lines. 471 is the measured minimum (232.5 fps); frame rate = 1 / (VTS * 9.1 us).
+const VTS: u16 = 471;
+/// Exposure in lines (9.1 us each); must be <= VTS - 10, longer exposures give black frames.
+const EXPOSURE_LINES: u32 = 200;
+/// Analog gain, 0x3509 (0x10 = 1x, 4 fractional bits).
+const GAIN: u8 = 0x80;
+
+const REG_MODE_SELECT: u16 = 0x0100;
+const REG_EXPOSURE: u16 = 0x3500; // 20 bits, 1/16 line units, 0x3500..0x3502
+const REG_GAIN: u16 = 0x3509;
+const REG_HTS: u16 = 0x380c;
+const REG_VTS: u16 = 0x380e;
+const MAX_EXPOSURE_MARGIN: u32 = 10;
+
+const REPORT_EVERY: Duration = Duration::from_secs(1);
+const PREVIEW_EVERY_REPORTS: u32 = 10;
+
+// ---------------------------------------------------------------------------------------------
+// Frame ring shared with the CSI ISR callbacks.
+// ---------------------------------------------------------------------------------------------
+
+/// One buffer being filled, the latest complete one, up to two held by the application, one spare:
+/// the ISR always finds a free buffer, so every frame is captured and none is overwritten while
+/// the application reads it.
+const RING: usize = 5;
+const NONE: usize = usize::MAX;
+
+static BUFS: [AtomicPtr<u8>; RING] = [const { AtomicPtr::new(ptr::null_mut()) }; RING];
+static BUF_LEN: AtomicUsize = AtomicUsize::new(0);
+static FILLING: AtomicUsize = AtomicUsize::new(NONE);
+static LATEST: AtomicUsize = AtomicUsize::new(NONE);
+static HELD: AtomicU32 = AtomicU32::new(0); // bitmask of buffers held by the application
+static SEQ: [AtomicU32; RING] = [const { AtomicU32::new(0) }; RING];
+static FRAMES: AtomicU32 = AtomicU32::new(0);
+static CSI_ERRORS: AtomicU32 = AtomicU32::new(0);
+static CSI_ERROR_FLAGS: AtomicU32 = AtomicU32::new(0);
+static NOTIFIER: AtomicPtr<Notifier> = AtomicPtr::new(ptr::null_mut());
+
+/// Called by the driver (from the ISR, and once from esp_cam_ctlr_start) for the next buffer.
+unsafe extern "C" fn on_get_new_trans(
+    _handle: sys::esp_cam_ctlr_handle_t,
+    trans: *mut sys::esp_cam_ctlr_trans_t,
+    _user_data: *mut c_void,
+) -> bool {
+    let cur = FILLING.load(Ordering::SeqCst); // buffer that just completed (or NONE at start)
+    let latest = LATEST.load(Ordering::SeqCst);
+    let held = HELD.load(Ordering::SeqCst);
+    if let Some(i) = (0..RING).find(|&i| i != cur && i != latest && held & (1 << i) == 0) {
+        FILLING.store(i, Ordering::SeqCst);
+        (*trans).buffer = BUFS[i].load(Ordering::SeqCst) as *mut c_void;
+        (*trans).buflen = BUF_LEN.load(Ordering::SeqCst);
+    }
+    // else: leave trans empty, the driver falls back to its internal backup buffer.
+    false
 }
 
 unsafe extern "C" fn on_trans_finished(
     _handle: sys::esp_cam_ctlr_handle_t,
-    _trans: *mut sys::esp_cam_ctlr_trans_t,
-    user_data: *mut c_void,
+    trans: *mut sys::esp_cam_ctlr_trans_t,
+    _user_data: *mut c_void,
 ) -> bool {
-    let ctx = &*(user_data as *const CamCtx);
-    let (_, woken) = ctx.frame_done.notify(NonZeroU32::new(1).unwrap());
-    woken
+    let buf = (*trans).buffer as *mut u8;
+    let n = FRAMES.fetch_add(1, Ordering::SeqCst) + 1;
+    if let Some(i) = (0..RING).find(|&i| BUFS[i].load(Ordering::SeqCst) == buf) {
+        SEQ[i].store(n, Ordering::SeqCst);
+        LATEST.store(i, Ordering::SeqCst);
+    }
+    let notifier = NOTIFIER.load(Ordering::SeqCst);
+    if !notifier.is_null() {
+        let (_, woken) = (*notifier).notify(NonZeroU32::new(1).unwrap());
+        return woken;
+    }
+    false
 }
 
 unsafe extern "C" fn on_error(
     _handle: sys::esp_cam_ctlr_handle_t,
     edata: *const sys::esp_cam_ctlr_error_event_data_t,
-    user_data: *mut c_void,
+    _user_data: *mut c_void,
 ) -> bool {
-    let ctx = &*(user_data as *const CamCtx);
-    ctx.csi_errors.fetch_add(1, Ordering::Relaxed);
+    CSI_ERRORS.fetch_add(1, Ordering::Relaxed);
     if !edata.is_null() {
-        ctx.csi_error_flags
-            .fetch_or((*edata).csi_host_err_evts, Ordering::Relaxed);
+        CSI_ERROR_FLAGS.fetch_or((*edata).csi_host_err_evts, Ordering::Relaxed);
     }
     false
 }
 
+/// A complete frame, held by the application until dropped.
+struct Frame {
+    index: usize,
+    seq: u32,
+}
+
+impl Frame {
+    /// Take the latest complete frame (the ISR will not reuse its buffer until it is dropped).
+    fn latest() -> Option<Self> {
+        interrupt::free(|| {
+            let l = LATEST.load(Ordering::SeqCst);
+            if l == NONE {
+                return None;
+            }
+            HELD.fetch_or(1 << l, Ordering::SeqCst);
+            Some(Frame { index: l, seq: SEQ[l].load(Ordering::SeqCst) })
+        })
+    }
+
+    fn pixels(&self) -> &[u8] {
+        // The driver invalidated the cache for this buffer when the DMA completed.
+        unsafe { core::slice::from_raw_parts(BUFS[self.index].load(Ordering::SeqCst), (WIDTH * HEIGHT) as usize) }
+    }
+}
+
+impl Drop for Frame {
+    fn drop(&mut self) {
+        HELD.fetch_and(!(1 << self.index), Ordering::SeqCst);
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Sensor helpers.
+// ---------------------------------------------------------------------------------------------
+
 const fn cam_sensor_ioc(cmd: u32, len: u32) -> u32 {
     (cmd << sys::ESP_CAM_SENSOR_IOC_ID_SHIFT) | (len << sys::ESP_CAM_SENSOR_IOC_ARG_LEN_SHIFT)
 }
-const IOC_S_TEST_PATTERN: u32 = cam_sensor_ioc(0x03, core::mem::size_of::<i32>() as u32);
-const IOC_S_STREAM: u32 = cam_sensor_ioc(0x04, core::mem::size_of::<i32>() as u32);
+const IOC_S_STREAM: u32 = cam_sensor_ioc(0x04, 4);
+const IOC_S_REG: u32 = cam_sensor_ioc(0x07, 8);
+
+struct Sensor(*mut sys::esp_cam_sensor_device_t);
+
+impl Sensor {
+    fn write(&self, reg: u16, val: u8) -> Result<(), EspError> {
+        let mut r = sys::esp_cam_sensor_reg_val_t { regaddr: reg as u32, value: val as u32 };
+        esp!(unsafe { sys::esp_cam_sensor_ioctl(self.0, IOC_S_REG, &mut r as *mut _ as *mut c_void) })
+    }
+
+    fn write16(&self, reg: u16, val: u16) -> Result<(), EspError> {
+        self.write(reg, (val >> 8) as u8)?;
+        self.write(reg + 1, val as u8)
+    }
+
+    fn set_exposure_lines(&self, lines: u32) -> Result<(), EspError> {
+        let v = lines << 4;
+        self.write(REG_EXPOSURE, (v >> 16) as u8 & 0x0f)?;
+        self.write(REG_EXPOSURE + 1, (v >> 8) as u8)?;
+        self.write(REG_EXPOSURE + 2, v as u8)
+    }
+
+    fn stream(&self, on: bool) -> Result<(), EspError> {
+        let mut v: i32 = on as i32;
+        esp!(unsafe { sys::esp_cam_sensor_ioctl(self.0, IOC_S_STREAM, &mut v as *mut _ as *mut c_void) })
+    }
+}
 
 fn main() {
-    // It is necessary to call this function once. Otherwise, some patches to the runtime
-    // implemented by esp-idf-sys might not link properly. See https://github.com/esp-rs/esp-idf-template/issues/71
     sys::link_patches();
-
-    // Bind the log crate to the ESP Logging facilities
     esp_idf_svc::log::EspLogger::initialize_default();
-
     if let Err(e) = run() {
-        log::error!("camera test failed: {e}");
+        log::error!("camera failed: {e}");
     }
     loop {
-        std::thread::sleep(std::time::Duration::from_secs(1));
+        std::thread::sleep(Duration::from_secs(1));
     }
 }
 
 fn run() -> Result<(), EspError> {
-    // ---- MIPI PHY power -------------------------------------------------------------------
+    // ---- MIPI PHY power ---------------------------------------------------------------------
     let mut ldo: sys::esp_ldo_channel_handle_t = ptr::null_mut();
     let ldo_cfg = sys::esp_ldo_channel_config_t {
         chan_id: MIPI_PHY_LDO_CHAN,
@@ -140,8 +244,7 @@ fn run() -> Result<(), EspError> {
         .find(|&a| unsafe { sys::i2c_master_probe(i2c_bus, a, 50) } == sys::ESP_OK)
         .ok_or_else(|| {
             log::error!(
-                "no OV9281 ACK on SDA=GPIO{SCCB_SDA_GPIO} SCL=GPIO{SCCB_SCL_GPIO} at any of {:02x?} \
-                 (check cable orientation, module power, pin config)",
+                "no OV9281 ACK on SDA=GPIO{SCCB_SDA_GPIO} SCL=GPIO{SCCB_SCL_GPIO} at any of {:02x?}",
                 SCCB_CANDIDATE_ADDRS
             );
             EspError::from_infallible::<{ sys::ESP_ERR_NOT_FOUND }>()
@@ -166,52 +269,69 @@ fn run() -> Result<(), EspError> {
         xclk_freq_hz: 24_000_000,
         sensor_port: sys::esp_cam_sensor_port_t_ESP_CAM_SENSOR_MIPI_CSI,
     };
-    let sensor = unsafe { sys::ov9281_detect(&mut sensor_cfg) };
-    if sensor.is_null() {
+    let dev = unsafe { sys::ov9281_detect(&mut sensor_cfg) };
+    if dev.is_null() {
         log::error!("ov9281_detect failed (wrong chip ID or SCCB error)");
         return Err(EspError::from_infallible::<{ sys::ESP_ERR_NOT_FOUND }>());
     }
+    let sensor = Sensor(dev);
 
-    let mut formats: sys::esp_cam_sensor_format_array_t = Default::default();
-    esp!(unsafe { sys::esp_cam_sensor_query_format(sensor, &mut formats) })?;
-    let formats = unsafe {
-        core::slice::from_raw_parts(formats.format_array, formats.count as usize)
-    };
-    let mut fmt = None;
-    for f in formats {
-        let name = unsafe { CStr::from_ptr(f.name) }.to_string_lossy();
-        log::info!("sensor format available: {name}");
-        if name == SENSOR_FORMAT {
-            fmt = Some(f);
-        }
-    }
-    let fmt = fmt.ok_or_else(|| {
-        log::error!("format {SENSOR_FORMAT} not compiled into the driver (check sdkconfig.defaults)");
-        EspError::from_infallible::<{ sys::ESP_ERR_NOT_SUPPORTED }>()
-    })?;
-    esp!(unsafe { sys::esp_cam_sensor_set_format(sensor, fmt) })?;
+    let mut fa: sys::esp_cam_sensor_format_array_t = Default::default();
+    esp!(unsafe { sys::esp_cam_sensor_query_format(dev, &mut fa) })?;
+    let formats = unsafe { core::slice::from_raw_parts(fa.format_array, fa.count as usize) };
+    let fmt = formats
+        .iter()
+        .find(|f| unsafe { CStr::from_ptr(f.name) }.to_bytes() == BASE_FORMAT.as_bytes())
+        .ok_or_else(|| {
+            log::error!("format {BASE_FORMAT} not compiled into the driver (check sdkconfig.defaults)");
+            EspError::from_infallible::<{ sys::ESP_ERR_NOT_SUPPORTED }>()
+        })?;
 
-    let (width, height) = (fmt.width as u32, fmt.height as u32);
-    let mipi = unsafe { fmt.__bindgen_anon_1.mipi_info };
+    // Base table (binned 640x400; it ends by starting the stream), then our timing in standby.
+    esp!(unsafe { sys::esp_cam_sensor_set_format(dev, fmt) })?;
+    sensor.write(REG_MODE_SELECT, 0)?;
+    sensor.write16(REG_HTS, HTS)?;
+    sensor.write16(REG_VTS, VTS)?;
+    let exposure = EXPOSURE_LINES.min(VTS as u32 - MAX_EXPOSURE_MARGIN);
+    sensor.set_exposure_lines(exposure)?;
+    sensor.write(REG_GAIN, GAIN)?;
+
+    let line_us = 2.0 * HTS as f32 / 160.0;
     log::info!(
-        "using {SENSOR_FORMAT}: {width}x{height}, {} lanes, mipi_clk {} MHz, {} fps",
-        mipi.lane_num,
-        mipi.mipi_clk / 1_000_000,
-        fmt.fps
+        "{WIDTH}x{HEIGHT} 2x2 binned, HTS {HTS} VTS {VTS}: line {line_us:.2} us, frame {:.3} ms ({:.1} fps), \
+         exposure {exposure} lines ({:.2} ms), gain 0x{GAIN:02x}",
+        line_us * VTS as f32 / 1000.0,
+        1e6 / (line_us * VTS as f32),
+        line_us * exposure as f32 / 1000.0
     );
 
-    if TEST_PATTERN {
-        let mut on: i32 = 1;
-        esp!(unsafe { sys::esp_cam_sensor_ioctl(sensor, IOC_S_TEST_PATTERN, &mut on as *mut _ as *mut c_void) })?;
-        log::info!("sensor test pattern enabled");
+    // ---- Frame ring ---------------------------------------------------------------------------
+    // Cache-line aligned start and length: the driver does cache maintenance on whole buffers
+    // from its ISR and asserts on misalignment.
+    let caps = sys::MALLOC_CAP_SPIRAM | sys::MALLOC_CAP_DMA | sys::MALLOC_CAP_CACHE_ALIGNED;
+    let line = sys::CONFIG_CACHE_L2_CACHE_LINE_SIZE as usize;
+    let len = ((WIDTH * HEIGHT) as usize).div_ceil(line) * line;
+    for b in &BUFS {
+        let p = unsafe { sys::heap_caps_calloc(1, len, caps) } as *mut u8;
+        if p.is_null() {
+            log::error!("cannot allocate frame buffers in PSRAM");
+            return Err(EspError::from_infallible::<{ sys::ESP_ERR_NO_MEM }>());
+        }
+        b.store(p, Ordering::SeqCst);
     }
+    BUF_LEN.store(len, Ordering::SeqCst);
 
-    // ---- CSI receiver -----------------------------------------------------------------------
+    let notification = Notification::new();
+    // The notifier must outlive the ISR callbacks: leak it (it lives as long as the program).
+    NOTIFIER.store(Arc::into_raw(notification.notifier()) as *mut Notifier, Ordering::SeqCst);
+
+    // ---- CSI receiver + ISP bypass ------------------------------------------------------------
+    let mipi = unsafe { fmt.__bindgen_anon_1.mipi_info };
     let mut csi_cfg = sys::esp_cam_ctlr_csi_config_t {
         ctlr_id: 0,
-        clk_src: 0, // default
-        h_res: width,
-        v_res: height,
+        clk_src: 0,
+        h_res: WIDTH,
+        v_res: HEIGHT,
         data_lane_num: mipi.lane_num as u8,
         // Same convention as Espressif's esp_video: the driver's `mipi_clk` is the lane rate.
         lane_bit_rate_mbps: (mipi.mipi_clk / 1_000_000) as i32,
@@ -224,24 +344,14 @@ fn run() -> Result<(), EspError> {
     csi_cfg.__bindgen_anon_1.set_byte_swap_en(0);
     let mut cam: sys::esp_cam_ctlr_handle_t = ptr::null_mut();
     esp!(unsafe { sys::esp_cam_new_csi_ctlr(&csi_cfg, &mut cam) })?;
-
-    let notification = Notification::new();
-    let ctx: &'static CamCtx = Box::leak(Box::new(CamCtx {
-        frame_done: notification.notifier(),
-        csi_errors: AtomicU32::new(0),
-        csi_error_flags: AtomicU32::new(0),
-    }));
     let cbs = sys::esp_cam_ctlr_evt_cbs_t {
-        on_get_new_trans: None, // frames are queued with esp_cam_ctlr_receive()
+        on_get_new_trans: Some(on_get_new_trans),
         on_trans_finished: Some(on_trans_finished),
         on_error: Some(on_error),
     };
-    esp!(unsafe {
-        sys::esp_cam_ctlr_register_event_callbacks(cam, &cbs, ctx as *const CamCtx as *mut c_void)
-    })?;
+    esp!(unsafe { sys::esp_cam_ctlr_register_event_callbacks(cam, &cbs, ptr::null_mut()) })?;
     esp!(unsafe { sys::esp_cam_ctlr_enable(cam) })?;
 
-    // ---- ISP (bypass: RAW8 straight through to memory) -------------------------------------
     let mut isp_cfg = sys::esp_isp_processor_cfg_t {
         clk_hz: ISP_CLK_HZ,
         input_data_source: sys::isp_input_data_source_t_ISP_INPUT_DATA_SOURCE_CSI,
@@ -249,89 +359,72 @@ fn run() -> Result<(), EspError> {
         output_data_color_type: sys::isp_color_t_ISP_COLOR_RAW8,
         has_line_start_packet: mipi.line_sync_en,
         has_line_end_packet: mipi.line_sync_en,
-        h_res: width,
-        v_res: height,
+        h_res: WIDTH,
+        v_res: HEIGHT,
         ..Default::default()
     };
+    // Bypass: the processor is only created (that configures the ISP input stage), not enabled;
+    // esp_isp_enable() rejects a bypassed processor.
     isp_cfg.flags.set_bypass_isp(1);
     let mut isp: sys::isp_proc_handle_t = ptr::null_mut();
-    // In bypass mode the processor is only created (that configures the ISP input stage);
-    // esp_isp_enable() is for the processing pipeline and rejects a bypassed processor.
     esp!(unsafe { sys::esp_isp_new_processor(&isp_cfg, &mut isp) })?;
 
-    // ---- Frame buffer -----------------------------------------------------------------------
-    // The driver does cache maintenance (esp_cache_msync) on the whole buffer from its ISR and
-    // asserts if start or length are not cache-line aligned. esp_cam_ctlr_alloc_buffer() is a
-    // plain heap_caps_calloc() that does not guarantee that, so allocate it ourselves:
-    // MALLOC_CAP_CACHE_ALIGNED aligns the start, and the length is rounded up to a whole line.
-    let buf_caps = sys::MALLOC_CAP_SPIRAM | sys::MALLOC_CAP_DMA | sys::MALLOC_CAP_CACHE_ALIGNED;
-    let line = sys::CONFIG_CACHE_L2_CACHE_LINE_SIZE as usize;
-    let frame_len = (width * height) as usize; // RAW8: 1 byte per pixel
-    let fb_len = frame_len.div_ceil(line) * line;
-    let fb = unsafe { sys::heap_caps_calloc(1, fb_len, buf_caps) } as *mut u8;
-    if fb.is_null() {
-        log::error!("cannot allocate {fb_len} byte frame buffer in PSRAM");
-        return Err(EspError::from_infallible::<{ sys::ESP_ERR_NO_MEM }>());
-    }
-
-    // ---- Start ------------------------------------------------------------------------------
+    // ---- Stream -----------------------------------------------------------------------------
     esp!(unsafe { sys::esp_cam_ctlr_start(cam) })?;
-    let mut on: i32 = 1;
-    esp!(unsafe { sys::esp_cam_sensor_ioctl(sensor, IOC_S_STREAM, &mut on as *mut _ as *mut c_void) })?;
-    log::info!("streaming");
+    sensor.stream(true)?;
 
-    let mut frames: u32 = 0;
+    // Per-frame health check: a frame whose mean differs by more than 25% of the signal (and more
+    // than 4 DN) from a running reference of good frames is counted as bad. Meant for a static scene.
+    let mut last_seq = 0;
+    let mut reference: Option<f32> = None;
+    let (mut checked, mut bad, mut mean_sum) = (0u32, 0u32, 0f32);
+    let (mut total_checked, mut total_bad) = (0u64, 0u64);
+    let mut reports = 0u32;
     let mut window_start = Instant::now();
+    let mut window_frames = FRAMES.load(Ordering::SeqCst);
+
     loop {
-        // Hand our buffer to the driver; it fills it with the next complete frame (frames that
-        // arrive while we hold the buffer go to the driver's internal backup buffer).
-        let mut trans = sys::esp_cam_ctlr_trans_t {
-            buffer: fb as *mut c_void,
-            buflen: fb_len,
-            received_size: 0,
-        };
-        esp!(unsafe { sys::esp_cam_ctlr_receive(cam, &mut trans, FRAME_TIMEOUT_MS) })?;
-
-        if notification.wait(FRAME_TIMEOUT_MS).is_none() {
-            log::warn!(
-                "no frame within {FRAME_TIMEOUT_MS} ms (CSI errors: {}, flags 0x{:x})",
-                ctx.csi_errors.load(Ordering::Relaxed),
-                ctx.csi_error_flags.load(Ordering::Relaxed)
-            );
-            continue;
+        notification.wait(100);
+        if let Some(frame) = Frame::latest() {
+            if frame.seq != last_seq {
+                last_seq = frame.seq;
+                let px = frame.pixels();
+                let (sum, n) = px.iter().step_by(97).fold((0u32, 0u32), |(s, n), &p| (s + p as u32, n + 1));
+                let mean = sum as f32 / n as f32;
+                match reference {
+                    Some(r) if (mean - r).abs() > (0.25 * (r - 16.0)).max(4.0) => bad += 1,
+                    // Good frame: track slow scene changes.
+                    Some(r) => reference = Some(0.9 * r + 0.1 * mean),
+                    None => reference = Some(mean),
+                }
+                checked += 1;
+                mean_sum += mean;
+            }
         }
-        frames += 1;
 
-        // The driver has already invalidated the cache for this buffer.
-        let frame = unsafe { core::slice::from_raw_parts(fb, frame_len) };
-
-        if frames % STATS_EVERY_FRAMES == 0 {
-            let elapsed = window_start.elapsed().as_secs_f32();
-            window_start = Instant::now();
-            let (min, max, mean) = stats(frame);
+        if window_start.elapsed() >= REPORT_EVERY {
+            let frames = FRAMES.load(Ordering::SeqCst);
+            let fps = (frames - window_frames) as f32 / window_start.elapsed().as_secs_f32();
+            total_checked += checked as u64;
+            total_bad += bad as u64;
             log::info!(
-                "frames {frames}: {:.1} fps, pixel min {min} max {max} mean {mean:.1}, CSI errors {} (flags 0x{:x})",
-                STATS_EVERY_FRAMES as f32 / elapsed,
-                ctx.csi_errors.load(Ordering::Relaxed),
-                ctx.csi_error_flags.load(Ordering::Relaxed)
+                "{fps:6.1} fps | frames {frames} | checked {checked} (bad {bad}, total bad {total_bad}/{total_checked}) | \
+                 mean {:.1} | CSI errors {} (0x{:x})",
+                mean_sum / checked.max(1) as f32,
+                CSI_ERRORS.load(Ordering::Relaxed),
+                CSI_ERROR_FLAGS.load(Ordering::Relaxed)
             );
-        }
-        if frames % PREVIEW_EVERY_FRAMES == 0 {
-            print_preview(frame, width as usize, height as usize);
+            reports += 1;
+            if reports % PREVIEW_EVERY_REPORTS == 0 {
+                if let Some(frame) = Frame::latest() {
+                    print_preview(frame.pixels(), WIDTH as usize, HEIGHT as usize);
+                }
+            }
+            (checked, bad, mean_sum) = (0, 0, 0.0);
+            window_start = Instant::now();
+            window_frames = frames;
         }
     }
-}
-
-/// Min / max / mean over a sparse grid of pixels (cheap enough to run every few frames).
-fn stats(frame: &[u8]) -> (u8, u8, f32) {
-    let (mut min, mut max, mut sum, mut n) = (u8::MAX, 0u8, 0u64, 0u64);
-    for &p in frame.iter().step_by(61) {
-        min = min.min(p);
-        max = max.max(p);
-        sum += p as u64;
-        n += 1;
-    }
-    (min, max, sum as f32 / n.max(1) as f32)
 }
 
 /// Low-resolution ASCII rendering of the frame, for checking focus/exposure over a serial console.

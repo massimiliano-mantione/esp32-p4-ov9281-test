@@ -5,10 +5,17 @@ authors = ["Massimiliano Mantione <massimiliano.mantione@gmail.com>"]
 edition = "2021"
 resolver = "2"
 rust-version = "1.82"
+default-run = "xxx"
 
 [[bin]]
 name = "xxx"
 harness = false # do not use the built-in cargo test harness -> resolve rust-analyzer errors
+
+# Measurement harness used to characterise binning and the frame-rate limits.
+[[bin]]
+name = "ov9281_experiments"
+path = "src/bin/ov9281_experiments.rs"
+harness = false
 
 [profile.release]
 opt-level = "s"
