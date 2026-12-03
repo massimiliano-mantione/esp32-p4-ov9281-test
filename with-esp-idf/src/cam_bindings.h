@@ -5,3 +5,6 @@
 #include "esp_sccb_i2c.h"
 #include "ov9281.h"
 #endif
+
+// Cache maintenance for DMA buffers (esp_cache_msync).
+#include "esp_cache.h"

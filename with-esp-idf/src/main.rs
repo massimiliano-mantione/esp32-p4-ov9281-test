@@ -402,9 +402,12 @@ fn run() -> Result<(), EspError> {
             }
         }
 
-        if window_start.elapsed() >= REPORT_EVERY {
+        // Sample time and frame count together, and start the next window from that same instant,
+        // so the time spent logging below is not lost from the frame-rate measurement.
+        let now = Instant::now();
+        if now - window_start >= REPORT_EVERY {
             let frames = FRAMES.load(Ordering::SeqCst);
-            let fps = (frames - window_frames) as f32 / window_start.elapsed().as_secs_f32();
+            let fps = (frames - window_frames) as f32 / (now - window_start).as_secs_f32();
             total_checked += checked as u64;
             total_bad += bad as u64;
             log::info!(
@@ -421,7 +424,7 @@ fn run() -> Result<(), EspError> {
                 }
             }
             (checked, bad, mean_sum) = (0, 0, 0.0);
-            window_start = Instant::now();
+            window_start = now;
             window_frames = frames;
         }
     }
