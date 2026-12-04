@@ -49,6 +49,7 @@ use core::ffi::{c_void, CStr};
 use core::num::NonZeroU32;
 use core::ptr;
 use core::sync::atomic::{AtomicBool, AtomicPtr, AtomicU32, Ordering::SeqCst};
+use std::ops::DerefMut;
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
@@ -151,8 +152,9 @@ const fn lines_us(lines: i64) -> i64 {
 
 /// Time after a section becomes ready at which the next frame starts overwriting it: one frame
 /// minus one section of readout (the section before it, in the next frame) minus the margin.
-const PROCESSING_WINDOW_US: u32 =
-    (NOMINAL_PERIOD16 / 16 - lines_us(1) * SECTION_BYTES as i64 / WIDTH as i64 - lines_us(READY_MARGIN_LINES)) as u32;
+const PROCESSING_WINDOW_US: u32 = (NOMINAL_PERIOD16 / 16
+    - lines_us(1) * SECTION_BYTES as i64 / WIDTH as i64
+    - lines_us(READY_MARGIN_LINES)) as u32;
 
 /// Markers (see `VERIFY`) are only written this soon after the frame-done interrupt: the next frame
 /// writes the last line of section 0 after the vertical blanking plus one section of rows.
@@ -197,7 +199,11 @@ impl Schedule {
         while self.next_k + 1 < SECTIONS {
             let at = self.ready_at(self.next_k);
             if at > now + MIN_ALARM_LEAD_US {
-                let cfg = sys::gptimer_alarm_config_t { alarm_count: at, reload_count: 0, flags: Default::default() };
+                let cfg = sys::gptimer_alarm_config_t {
+                    alarm_count: at,
+                    reload_count: 0,
+                    flags: Default::default(),
+                };
                 unsafe { sys::gptimer_set_alarm_action(TIMER.load(SeqCst), &cfg) };
                 return;
             }
@@ -210,8 +216,12 @@ impl Schedule {
 struct IsrCell<T>(UnsafeCell<T>);
 unsafe impl<T> Sync for IsrCell<T> {}
 
-static SCHEDULE: IsrCell<Schedule> =
-    IsrCell(UnsafeCell::new(Schedule { last_done: 0, period16: NOMINAL_PERIOD16, base: 0, next_k: SECTIONS }));
+static SCHEDULE: IsrCell<Schedule> = IsrCell(UnsafeCell::new(Schedule {
+    last_done: 0,
+    period16: NOMINAL_PERIOD16,
+    base: 0,
+    next_k: SECTIONS,
+}));
 
 /// Mark sections up to `ready` (a READY count) as complete, the last one at time `at`.
 fn publish(ready: u32, at: u64) {
@@ -280,7 +290,10 @@ unsafe extern "C" fn on_alarm(
     interrupt::free(|| {
         let s = &mut *SCHEDULE.0.get();
         if s.next_k + 1 < SECTIONS {
-            publish(s.base.wrapping_add(s.next_k as u32 + 1), s.ready_at(s.next_k));
+            publish(
+                s.base.wrapping_add(s.next_k as u32 + 1),
+                s.ready_at(s.next_k),
+            );
             s.next_k += 1;
             s.arm(now);
         }
@@ -307,7 +320,6 @@ unsafe extern "C" fn on_error(
 // Statistics for the report, reset at every report (`swap(0)`).
 static PROCESSED: AtomicU32 = AtomicU32::new(0); // complete frames processed
 static INCOMPLETE: AtomicU32 = AtomicU32::new(0); // frames dropped: a section was skipped, early or torn
-static BAD: AtomicU32 = AtomicU32::new(0); // complete frames failing the brightness check
 static SKIPPED: AtomicU32 = AtomicU32::new(0);
 static EARLY: AtomicU32 = AtomicU32::new(0);
 static TORN: AtomicU32 = AtomicU32::new(0);
@@ -319,7 +331,6 @@ static FRAME_LATENCY_MAX: AtomicU32 = AtomicU32::new(0); // last pixel in memory
 static FRAME_LATENCY_SUM: AtomicU32 = AtomicU32::new(0);
 static FRAME_LATENCY_N: AtomicU32 = AtomicU32::new(0);
 static BUSY_US: AtomicU32 = AtomicU32::new(0);
-static MEAN_BITS: AtomicU32 = AtomicU32::new(0);
 
 const PREVIEW_COLS: usize = 64;
 const PREVIEW_ROWS: usize = 24;
@@ -347,33 +358,51 @@ fn read_line(p: *const u8) -> [u8; CACHE_LINE] {
     core::array::from_fn(|i| unsafe { ptr::read_volatile(p.add(i)) })
 }
 
+const PROCESS_WIDTH: usize = WIDTH as usize;
+const PROCESS_ROWS: usize = 6;
+/// Stack of the processing task: `FrameState` (with the ~9.6 KB `SobelRowBuffers`) lives on it.
+const PROCESSING_STACK: usize = 32 * 1024;
+
 /// Results accumulated over the sections of one frame.
 struct FrameState {
     complete: bool,
-    sum: u64,
+
+    sobel_buffers: SobelRowBuffers<PROCESS_WIDTH>,
+
     want_preview: bool,
     preview: [u8; PREVIEW_COLS * PREVIEW_ROWS],
-    /// Running brightness reference of good frames (for the health check).
-    reference: Option<f32>,
 }
 
 impl FrameState {
     fn start(&mut self) {
         self.complete = true;
-        self.sum = 0;
+        self.sobel_buffers.clear();
         self.want_preview = PREVIEW_WANTED.load(SeqCst);
     }
 
     /// The application's per-section work: here, sum of all pixels and preview sampling.
     fn process(&mut self, k: usize, pixels: &[u8]) {
-        self.sum += sum_bytes(pixels);
+        let mut out_mag = [0u8; PROCESS_WIDTH];
+        self.sobel_buffers.reset_indices();
+        for row in pixels
+            .as_chunks::<PROCESS_WIDTH>()
+            .0
+            .iter()
+            .take(PROCESS_ROWS)
+        {
+            self.sobel_buffers.push_row(row, &mut out_mag);
+        }
+
         if self.want_preview {
             let base = k * SECTION_BYTES;
             for r in 0..PREVIEW_ROWS {
                 let y = r * HEIGHT as usize / PREVIEW_ROWS + HEIGHT as usize / (2 * PREVIEW_ROWS);
                 for c in 0..PREVIEW_COLS {
                     let x = c * WIDTH as usize / PREVIEW_COLS + WIDTH as usize / (2 * PREVIEW_COLS);
-                    if let Some(&p) = (y * WIDTH as usize + x).checked_sub(base).and_then(|o| pixels.get(o)) {
+                    if let Some(&p) = (y * WIDTH as usize + x)
+                        .checked_sub(base)
+                        .and_then(|o| pixels.get(o))
+                    {
                         self.preview[r * PREVIEW_COLS + c] = p;
                     }
                 }
@@ -382,18 +411,7 @@ impl FrameState {
     }
 
     fn finish(&mut self) {
-        // Health check for a static scene: a frame whose mean differs by more than 25% of the signal
-        // (and more than 4 DN) from the reference is bad.
-        let mean = self.sum as f32 / FRAME_BYTES as f32;
-        match self.reference {
-            Some(r) if (mean - r).abs() > (0.25 * (r - 16.0)).max(4.0) => {
-                BAD.fetch_add(1, SeqCst);
-            }
-            Some(r) => self.reference = Some(0.9 * r + 0.1 * mean),
-            None => self.reference = Some(mean),
-        }
         PROCESSED.fetch_add(1, SeqCst);
-        MEAN_BITS.store(mean.to_bits(), SeqCst);
         if self.want_preview {
             if let Ok(mut p) = PREVIEW.try_lock() {
                 *p = Some(self.preview);
@@ -401,18 +419,6 @@ impl FrameState {
             }
         }
     }
-}
-
-/// Sum of all bytes (4 bytes per load, two 16-bit lanes per 32-bit accumulator).
-fn sum_bytes(px: &[u8]) -> u64 {
-    let (head, words, tail) = unsafe { px.align_to::<u32>() };
-    let mut total: u64 = head.iter().chain(tail).map(|&b| b as u64).sum();
-    // 128 words add at most 128 * 2 * 255 = 65280 per lane: no carry into the other lane.
-    for chunk in words.chunks(128) {
-        let acc = chunk.iter().fold(0u32, |a, &w| a + (w & 0x00ff_00ff) + ((w >> 8) & 0x00ff_00ff));
-        total += ((acc & 0xffff) + (acc >> 16)) as u64;
-    }
-    total
 }
 
 /// Write the marker into the last cache line of every section. Only valid between the moment all
@@ -448,7 +454,9 @@ fn process_section(k: usize, ready_at: u32, frame: &mut FrameState) {
 
     let first_line = if VERIFY {
         // The last section is signalled by the frame-done interrupt itself: nothing to check.
-        if k < SECTIONS - 1 && read_line(unsafe { section.add(SECTION_BYTES - CACHE_LINE) }) == marker(k) {
+        if k < SECTIONS - 1
+            && read_line(unsafe { section.add(SECTION_BYTES - CACHE_LINE) }) == marker(k)
+        {
             EARLY.fetch_add(1, SeqCst);
             frame.complete = false;
         }
@@ -457,7 +465,9 @@ fn process_section(k: usize, ready_at: u32, frame: &mut FrameState) {
         [0; CACHE_LINE]
     };
 
-    frame.process(k, unsafe { core::slice::from_raw_parts(section, SECTION_BYTES) });
+    frame.process(k, unsafe {
+        core::slice::from_raw_parts(section, SECTION_BYTES)
+    });
     if EXTRA_WORK_US > 0 {
         while now_us().wrapping_sub(start) < EXTRA_WORK_US {}
     }
@@ -484,13 +494,15 @@ fn process_section(k: usize, ready_at: u32, frame: &mut FrameState) {
 }
 
 fn processing_task() {
-    PROCESSING_TASK.store(unsafe { sys::xTaskGetCurrentTaskHandle() } as *mut c_void, SeqCst);
+    PROCESSING_TASK.store(
+        unsafe { sys::xTaskGetCurrentTaskHandle() } as *mut c_void,
+        SeqCst,
+    );
     let mut frame = FrameState {
         complete: false,
-        sum: 0,
+        sobel_buffers: SobelRowBuffers::new(),
         want_preview: false,
         preview: [0; PREVIEW_COLS * PREVIEW_ROWS],
-        reference: None,
     };
     // Next section to process (number as in READY, not wrapping); starts at the first frame boundary.
     let mut next: Option<u64> = None;
@@ -552,8 +564,13 @@ struct Sensor(*mut sys::esp_cam_sensor_device_t);
 
 impl Sensor {
     fn write(&self, reg: u16, val: u8) -> Result<(), EspError> {
-        let mut r = sys::esp_cam_sensor_reg_val_t { regaddr: reg as u32, value: val as u32 };
-        esp!(unsafe { sys::esp_cam_sensor_ioctl(self.0, IOC_S_REG, &mut r as *mut _ as *mut c_void) })
+        let mut r = sys::esp_cam_sensor_reg_val_t {
+            regaddr: reg as u32,
+            value: val as u32,
+        };
+        esp!(unsafe {
+            sys::esp_cam_sensor_ioctl(self.0, IOC_S_REG, &mut r as *mut _ as *mut c_void)
+        })
     }
 
     fn write16(&self, reg: u16, val: u16) -> Result<(), EspError> {
@@ -570,7 +587,9 @@ impl Sensor {
 
     fn stream(&self, on: bool) -> Result<(), EspError> {
         let mut v: i32 = on as i32;
-        esp!(unsafe { sys::esp_cam_sensor_ioctl(self.0, IOC_S_STREAM, &mut v as *mut _ as *mut c_void) })
+        esp!(unsafe {
+            sys::esp_cam_sensor_ioctl(self.0, IOC_S_STREAM, &mut v as *mut _ as *mut c_void)
+        })
     }
 }
 
@@ -588,7 +607,9 @@ fn main() {
 fn run() -> Result<(), EspError> {
     // ---- Frame buffer (first, while internal RAM is not fragmented) ---------------------------
     let caps = sys::MALLOC_CAP_INTERNAL | sys::MALLOC_CAP_DMA | sys::MALLOC_CAP_CACHE_ALIGNED;
-    let largest = || unsafe { sys::heap_caps_get_largest_free_block(sys::MALLOC_CAP_INTERNAL | sys::MALLOC_CAP_DMA) };
+    let largest = || unsafe {
+        sys::heap_caps_get_largest_free_block(sys::MALLOC_CAP_INTERNAL | sys::MALLOC_CAP_DMA)
+    };
     let before = largest();
     let buf = unsafe { sys::heap_caps_calloc(1, FRAME_BYTES, caps) } as *mut u8;
     if buf.is_null() {
@@ -668,7 +689,9 @@ fn run() -> Result<(), EspError> {
         .iter()
         .find(|f| unsafe { CStr::from_ptr(f.name) }.to_bytes() == BASE_FORMAT.as_bytes())
         .ok_or_else(|| {
-            log::error!("format {BASE_FORMAT} not compiled into the driver (check sdkconfig.defaults)");
+            log::error!(
+                "format {BASE_FORMAT} not compiled into the driver (check sdkconfig.defaults)"
+            );
             EspError::from_infallible::<{ sys::ESP_ERR_NOT_SUPPORTED }>()
         })?;
 
@@ -708,7 +731,9 @@ fn run() -> Result<(), EspError> {
     let mut timer: sys::gptimer_handle_t = ptr::null_mut();
     esp!(unsafe { sys::gptimer_new_timer(&timer_cfg, &mut timer) })?;
     TIMER.store(timer, SeqCst);
-    let timer_cbs = sys::gptimer_event_callbacks_t { on_alarm: Some(on_alarm) };
+    let timer_cbs = sys::gptimer_event_callbacks_t {
+        on_alarm: Some(on_alarm),
+    };
     esp!(unsafe { sys::gptimer_register_event_callbacks(timer, &timer_cbs, ptr::null_mut()) })?;
     esp!(unsafe { sys::gptimer_enable(timer) })?;
     esp!(unsafe { sys::gptimer_start(timer) })?;
@@ -716,14 +741,14 @@ fn run() -> Result<(), EspError> {
     // ---- Processing task on the other core ---------------------------------------------------
     ThreadSpawnConfiguration {
         name: Some(c"pipeline"),
-        stack_size: 8192,
+        stack_size: PROCESSING_STACK,
         priority: PROCESSING_PRIORITY,
         pin_to_core: Some(PROCESSING_CORE),
         ..Default::default()
     }
     .set()?;
     std::thread::Builder::new()
-        .stack_size(8192)
+        .stack_size(PROCESSING_STACK)
         .spawn(processing_task)
         .expect("cannot spawn the processing task");
     ThreadSpawnConfiguration::default().set()?;
@@ -785,7 +810,7 @@ fn run() -> Result<(), EspError> {
 /// Once a second: frame rate, processing results, pipeline health and latency.
 fn report_loop() -> ! {
     let mut reports = 0u32;
-    let (mut total_incomplete, mut total_skipped, mut total_early, mut total_torn, mut total_bad) = (0, 0, 0, 0, 0);
+    let (mut total_incomplete, mut total_skipped, mut total_early, mut total_torn) = (0, 0, 0, 0);
     let mut window_start = Instant::now();
     let mut window_frames = FRAMES.load(SeqCst);
     loop {
@@ -796,30 +821,28 @@ fn report_loop() -> ! {
         let fps = (frames - window_frames) as f32 * 1e6 / elapsed_us;
         let processed = PROCESSED.swap(0, SeqCst);
         let incomplete = INCOMPLETE.swap(0, SeqCst);
-        let bad = BAD.swap(0, SeqCst);
         let skipped = SKIPPED.swap(0, SeqCst);
         let early = EARLY.swap(0, SeqCst);
         let torn = TORN.swap(0, SeqCst);
         let latency_n = LATENCY_N.swap(0, SeqCst).max(1);
         let latency_avg = LATENCY_SUM.swap(0, SeqCst) / latency_n;
-        let frame_latency_avg = FRAME_LATENCY_SUM.swap(0, SeqCst) / FRAME_LATENCY_N.swap(0, SeqCst).max(1);
+        let frame_latency_avg =
+            FRAME_LATENCY_SUM.swap(0, SeqCst) / FRAME_LATENCY_N.swap(0, SeqCst).max(1);
         let busy = BUSY_US.swap(0, SeqCst) as f32 / elapsed_us * 100.0;
-        (total_incomplete, total_skipped, total_early, total_torn, total_bad) = (
+        (total_incomplete, total_skipped, total_early, total_torn) = (
             total_incomplete + incomplete,
             total_skipped + skipped,
             total_early + early,
             total_torn + torn,
-            total_bad + bad,
         );
         log::info!(
-            "{fps:6.1} fps | processed {processed}, dropped {incomplete} ({total_incomplete}), bad {bad} ({total_bad}) | \
+            "{fps:6.1} fps | processed {processed}, dropped {incomplete} ({total_incomplete})) | \
              sections skipped {skipped} ({total_skipped}), early {early} ({total_early}), torn {torn} ({total_torn}) | \
              latency us: wake max {}, section avg {latency_avg} max {}, frame avg {frame_latency_avg} max {} | \
-             load {busy:.1}% | mean {:.1} | CSI errors {} (0x{:x})",
+             load {busy:.1}% | CSI errors {} (0x{:x})",
             WAKE_MAX.swap(0, SeqCst),
             LATENCY_MAX.swap(0, SeqCst),
             FRAME_LATENCY_MAX.swap(0, SeqCst),
-            f32::from_bits(MEAN_BITS.load(SeqCst)),
             CSI_ERRORS.load(SeqCst),
             CSI_ERROR_FLAGS.load(SeqCst)
         );
@@ -830,7 +853,7 @@ fn report_loop() -> ! {
         if reports % PREVIEW_EVERY_REPORTS == 0 {
             PREVIEW_WANTED.store(true, SeqCst);
         }
-        if let Some(p) = PREVIEW.lock().unwrap().take() {
+        if let Some(p) = PREVIEW.lock().unwrap().deref_mut().take() {
             print_preview(&p);
         }
     }
@@ -842,8 +865,126 @@ fn print_preview(samples: &[u8; PREVIEW_COLS * PREVIEW_ROWS]) {
     let mut out = String::with_capacity((PREVIEW_COLS + 1) * PREVIEW_ROWS + 1);
     out.push('\n');
     for row in samples.chunks(PREVIEW_COLS) {
-        out.extend(row.iter().map(|&p| RAMP[p as usize * (RAMP.len() - 1) / 255] as char));
+        out.extend(
+            row.iter()
+                .map(|&p| RAMP[p as usize * (RAMP.len() - 1) / 255] as char),
+        );
         out.push('\n');
     }
     log::info!("preview:{out}");
+}
+
+pub struct SobelRowBuffers<const W: usize> {
+    // 3 rolling input rows (e.g., y-1, y, y+1)
+    rows: [[u8; W]; 3],
+    // Precomputed 1D horizontal smooth [1, 2, 1] for each of the 3 rows
+    h_smooth: [[u16; W]; 3],
+    // Precomputed 1D horizontal diff [-1, 0, 1] for each of the 3 rows
+    h_diff: [[i16; W]; 3],
+    // Ring indices mapping logical (-1, 0, +1) -> physical slot (0..2)
+    idx_prev: usize,
+    idx_curr: usize,
+    idx_next: usize,
+    rows_loaded: usize,
+}
+
+impl<const W: usize> SobelRowBuffers<W> {
+    pub const fn new() -> Self {
+        Self {
+            rows: [[0; W]; 3],
+            h_smooth: [[0; W]; 3],
+            h_diff: [[0; W]; 3],
+            idx_prev: 0,
+            idx_curr: 1,
+            idx_next: 2,
+            rows_loaded: 0,
+        }
+    }
+
+    pub fn reset_indices(&mut self) {
+        self.idx_prev = 0;
+        self.idx_curr = 1;
+        self.idx_next = 2;
+        self.rows_loaded = 0;
+    }
+
+    pub fn clear(&mut self) {
+        for l in self.rows.iter_mut() {
+            l.fill(0);
+        }
+        for l in self.h_smooth.iter_mut() {
+            l.fill(0);
+        }
+        for l in self.h_diff.iter_mut() {
+            l.fill(0);
+        }
+        self.reset_indices();
+    }
+
+    #[inline]
+    fn compute_1d_row(src: &[u8; W], smooth: &mut [u16; W], diff: &mut [i16; W]) {
+        smooth[0] = (src[0] as u16) * 4;
+        diff[0] = 0;
+
+        for x in 1..W.saturating_sub(1) {
+            let left = src[x - 1] as i16;
+            let mid = src[x] as u16;
+            let right = src[x + 1] as i16;
+
+            smooth[x] = (left as u16) + 2 * mid + (right as u16);
+            diff[x] = right - left;
+        }
+
+        if W > 1 {
+            smooth[W - 1] = (src[W - 1] as u16) * 4;
+            diff[W - 1] = 0;
+        }
+    }
+
+    /// Push the next raw grayscale row of width `W`.
+    /// Once at least 3 rows have been pushed, writes the Sobel magnitude for the
+    /// middle row (`idx_curr`) into `out_mag` and returns `true`.
+    pub fn push_row(&mut self, incoming: &[u8; W], out_mag: &mut [u8; W]) -> bool {
+        // Rotate ring slots: old `prev` becomes new `next`
+        let slot = self.idx_prev;
+        self.rows[slot].copy_from_slice(incoming);
+        Self::compute_1d_row(
+            &self.rows[slot],
+            &mut self.h_smooth[slot],
+            &mut self.h_diff[slot],
+        );
+
+        self.idx_prev = self.idx_curr;
+        self.idx_curr = self.idx_next;
+        self.idx_next = slot;
+        self.rows_loaded += 1;
+
+        if self.rows_loaded < 3 {
+            return false;
+        }
+
+        let p = self.idx_prev;
+        let c = self.idx_curr;
+        let n = self.idx_next;
+
+        out_mag[0] = 0;
+        for x in 1..W.saturating_sub(1) {
+            // Sobel Gx = dx(y-1) + 2*dx(y) + dx(y+1)
+            let gx: i32 = (self.h_diff[p][x] as i32)
+                + 2 * (self.h_diff[c][x] as i32)
+                + (self.h_diff[n][x] as i32);
+
+            // Sobel Gy = sx(y+1) - sx(y-1)
+            let gy: i32 = (self.h_smooth[n][x] as i32) - (self.h_smooth[p][x] as i32);
+
+            // L1 approximation scaled down by 4 to fit u8 cleanly
+            let mag = (gx.unsigned_abs() + gy.unsigned_abs()) >> 2;
+            out_mag[x] = mag.min(255) as u8;
+        }
+        if W > 1 {
+            out_mag[W - 1] = 0;
+        }
+
+        true
+    }
 }
