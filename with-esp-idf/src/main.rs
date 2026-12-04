@@ -331,11 +331,17 @@ static FRAME_LATENCY_MAX: AtomicU32 = AtomicU32::new(0); // last pixel in memory
 static FRAME_LATENCY_SUM: AtomicU32 = AtomicU32::new(0);
 static FRAME_LATENCY_N: AtomicU32 = AtomicU32::new(0);
 static BUSY_US: AtomicU32 = AtomicU32::new(0);
+static BUSY_N: AtomicU32 = AtomicU32::new(0); // sections processed (BUSY_US is their total time)
+// Sum of the edge magnitudes and number of edge rows of the last processed frame.
+static EDGE_SUM: AtomicU32 = AtomicU32::new(0);
+static EDGE_ROWS: AtomicU32 = AtomicU32::new(0);
 
 const PREVIEW_COLS: usize = 64;
 const PREVIEW_ROWS: usize = 24;
 static PREVIEW_WANTED: AtomicBool = AtomicBool::new(false);
-static PREVIEW: Mutex<Option<[u8; PREVIEW_COLS * PREVIEW_ROWS]>> = Mutex::new(None);
+/// (raw image, edge magnitude) samples of one frame.
+static PREVIEW: Mutex<Option<([u8; PREVIEW_COLS * PREVIEW_ROWS], [u8; PREVIEW_COLS * PREVIEW_ROWS])>> =
+    Mutex::new(None);
 
 const MSYNC_M2C: i32 = 1 << 3; // ESP_CACHE_MSYNC_FLAG_DIR_M2C: invalidate, next reads come from memory
 const MSYNC_C2M_INVALIDATE: i32 = (1 << 2) | (1 << 0); // write back, then invalidate
@@ -359,38 +365,122 @@ fn read_line(p: *const u8) -> [u8; CACHE_LINE] {
 }
 
 const PROCESS_WIDTH: usize = WIDTH as usize;
-const PROCESS_ROWS: usize = 6;
-/// Stack of the processing task: `FrameState` (with the ~9.6 KB `SobelRowBuffers`) lives on it.
-const PROCESSING_STACK: usize = 32 * 1024;
+/// Image rows in one section.
+const SECTION_ROWS: usize = SECTION_BYTES / PROCESS_WIDTH;
+const _: () = assert!(
+    SECTION_BYTES % PROCESS_WIDTH == 0 && SECTION_ROWS >= 2,
+    "sections must hold at least 2 whole rows"
+);
+/// Sections the edge detector runs on (0 = top of the image): `SECTIONS / 2..SECTIONS` is the
+/// bottom half of the frame, `0..SECTIONS` the whole frame. Edges are computed for every row whose
+/// 3x3 neighbourhood is in these sections (plus the zeroed top/bottom image border rows).
+const SOBEL_SECTIONS: core::ops::Range<usize> = SECTIONS / 2..SECTIONS;
+/// Stack of the processing task (`FrameState` lives on it).
+const PROCESSING_STACK: usize = 16 * 1024;
+
+type Row = [u8; PROCESS_WIDTH];
+
+/// A value aligned to (and padded to a multiple of) a cache line, e.g. a row buffer: whole cache
+/// lines can be loaded/flushed for it, and 128-bit SIMD loads/stores of it are always aligned.
+#[derive(Clone, Copy)]
+#[repr(C, align(64))] // must be a literal: kept equal to CACHE_LINE by the assertion below
+pub struct CacheAligned<T>(pub T);
+const _: () = assert!(core::mem::align_of::<CacheAligned<u8>>() == CACHE_LINE);
+
+impl<T> core::ops::Deref for CacheAligned<T> {
+    type Target = T;
+    fn deref(&self) -> &T {
+        &self.0
+    }
+}
+impl<T> core::ops::DerefMut for CacheAligned<T> {
+    fn deref_mut(&mut self) -> &mut T {
+        &mut self.0
+    }
+}
+
+/// Rows `first..first + n` of the frame buffer, read directly (no cache maintenance).
+///
+/// # Safety
+/// The rows must be complete and not being overwritten while the returned slice is used.
+unsafe fn frame_rows<'a>(first: usize, n: usize) -> &'a [Row] {
+    let p = FRAME_BUF.load(SeqCst).add(first * PROCESS_WIDTH) as *const Row;
+    core::slice::from_raw_parts(p, n)
+}
+
+/// Sum of bytes, a 32-bit word (2 bytes per 16-bit lane) at a time: about 4x faster than byte by
+/// byte on aligned data such as a `CacheAligned` row.
+fn byte_sum(bytes: &[u8]) -> u32 {
+    let (head, words, tail) = unsafe { bytes.align_to::<u32>() };
+    let mut total: u32 = head.iter().chain(tail).map(|&b| b as u32).sum();
+    // A 16-bit lane takes 2 * 255 per word: flush the lanes every 128 words, before they overflow.
+    for chunk in words.chunks(128) {
+        let lanes = chunk
+            .iter()
+            .fold(0u32, |acc, &w| acc + (w & 0x00ff_00ff) + ((w >> 8) & 0x00ff_00ff));
+        total += (lanes & 0xffff) + (lanes >> 16);
+    }
+    total
+}
+
+fn preview_row(y: usize) -> usize {
+    y * PREVIEW_ROWS / HEIGHT as usize
+}
 
 /// Results accumulated over the sections of one frame.
 struct FrameState {
     complete: bool,
 
-    sobel_buffers: SobelRowBuffers<PROCESS_WIDTH>,
+    sobel: SobelRows<PROCESS_WIDTH>,
+    /// Sum of the edge magnitudes and number of edge rows produced in this frame.
+    edge_sum: u32,
+    edge_rows: u32,
 
     want_preview: bool,
     preview: [u8; PREVIEW_COLS * PREVIEW_ROWS],
+    edge_preview: [u8; PREVIEW_COLS * PREVIEW_ROWS],
 }
 
 impl FrameState {
     fn start(&mut self) {
         self.complete = true;
-        self.sobel_buffers.clear();
+        self.sobel.forget_carry();
+        self.edge_sum = 0;
+        self.edge_rows = 0;
         self.want_preview = PREVIEW_WANTED.load(SeqCst);
+        if self.want_preview {
+            self.edge_preview.fill(0);
+        }
     }
 
-    /// The application's per-section work: here, sum of all pixels and preview sampling.
+    /// The application's per-section work: Sobel edge magnitude, and preview sampling.
     fn process(&mut self, k: usize, pixels: &[u8]) {
-        let mut out_mag = [0u8; PROCESS_WIDTH];
-        self.sobel_buffers.reset_indices();
-        for row in pixels
-            .as_chunks::<PROCESS_WIDTH>()
-            .0
-            .iter()
-            .take(PROCESS_ROWS)
-        {
-            self.sobel_buffers.push_row(row, &mut out_mag);
+        if SOBEL_SECTIONS.contains(&k) {
+            if k > 0 && !self.sobel.has_carry_from(k - 1) {
+                // First processed section of the frame: take the 2 rows above it from the
+                // previous section, which is complete and (being 1 row ahead of this section in
+                // the overwrite order) has been overwritten for at most a row time less.
+                let first = k * SECTION_ROWS - 2;
+                let p = unsafe { FRAME_BUF.load(SeqCst).add(first * PROCESS_WIDTH) };
+                msync(p, 2 * PROCESS_WIDTH, MSYNC_M2C);
+                let rows = unsafe { frame_rows(first, 2) };
+                self.sobel.set_carry(k - 1, &rows[0], &rows[1]);
+            }
+
+            let rows: &[Row; SECTION_ROWS] = pixels.as_chunks().0.try_into().unwrap();
+            let Self { sobel, edge_sum, edge_rows, want_preview, edge_preview, .. } = self;
+            sobel.section(k, rows, k == SECTIONS - 1, |y, mag| {
+                // Consume one row of edge magnitudes (here: just a frame statistic).
+                *edge_sum += byte_sum(mag);
+                *edge_rows += 1;
+                if *want_preview {
+                    // Maximum over each preview cell, so that thin edges are not missed.
+                    let cells = &mut edge_preview[preview_row(y) * PREVIEW_COLS..][..PREVIEW_COLS];
+                    for (cell, px) in cells.iter_mut().zip(mag.chunks(PROCESS_WIDTH / PREVIEW_COLS)) {
+                        *cell = px.iter().fold(*cell, |a, &b| a.max(b));
+                    }
+                }
+            });
         }
 
         if self.want_preview {
@@ -412,9 +502,11 @@ impl FrameState {
 
     fn finish(&mut self) {
         PROCESSED.fetch_add(1, SeqCst);
+        EDGE_SUM.store(self.edge_sum, SeqCst);
+        EDGE_ROWS.store(self.edge_rows, SeqCst);
         if self.want_preview {
             if let Ok(mut p) = PREVIEW.try_lock() {
-                *p = Some(self.preview);
+                *p = Some((self.preview, self.edge_preview));
                 PREVIEW_WANTED.store(false, SeqCst);
             }
         }
@@ -491,18 +583,46 @@ fn process_section(k: usize, ready_at: u32, frame: &mut FrameState) {
         FRAME_LATENCY_N.fetch_add(1, SeqCst);
     }
     BUSY_US.fetch_add(end.wrapping_sub(start), SeqCst);
+    BUSY_N.fetch_add(1, SeqCst);
+}
+
+
+/// Log the cost of the edge kernel and of the row consumer, in CPU cycles per pixel, measured on
+/// the frame buffer (before streaming starts, so without DMA traffic).
+fn benchmark_kernel() {
+    let cpu_mhz = sys::CONFIG_ESP_DEFAULT_CPU_FREQ_MHZ as f32;
+    let cycles_per_px = |us: u32, rows: usize| us as f32 * cpu_mhz / (rows * PROCESS_WIDTH) as f32;
+    let rows = unsafe { frame_rows(0, SECTION_ROWS) };
+    let mut out = CacheAligned([0u8; PROCESS_WIDTH]);
+    msync(FRAME_BUF.load(SeqCst), SECTION_BYTES, MSYNC_M2C);
+    let t = now_us();
+    for j in 2..SECTION_ROWS {
+        sobel_row(rows[j - 2..=j].try_into().unwrap(), &mut out);
+        core::hint::black_box(&mut out);
+    }
+    let kernel = cycles_per_px(now_us().wrapping_sub(t), SECTION_ROWS - 2);
+    let t = now_us();
+    for _ in 0..SECTION_ROWS {
+        core::hint::black_box(byte_sum(core::hint::black_box(&out[..])));
+    }
+    let sum = cycles_per_px(now_us().wrapping_sub(t), SECTION_ROWS);
+    log::info!("edge kernel {kernel:.1} cycles/px, row sum {sum:.1} cycles/px");
 }
 
 fn processing_task() {
+    benchmark_kernel();
     PROCESSING_TASK.store(
         unsafe { sys::xTaskGetCurrentTaskHandle() } as *mut c_void,
         SeqCst,
     );
     let mut frame = FrameState {
         complete: false,
-        sobel_buffers: SobelRowBuffers::new(),
+        sobel: SobelRows::new(),
+        edge_sum: 0,
+        edge_rows: 0,
         want_preview: false,
         preview: [0; PREVIEW_COLS * PREVIEW_ROWS],
+        edge_preview: [0; PREVIEW_COLS * PREVIEW_ROWS],
     };
     // Next section to process (number as in READY, not wrapping); starts at the first frame boundary.
     let mut next: Option<u64> = None;
@@ -828,7 +948,11 @@ fn report_loop() -> ! {
         let latency_avg = LATENCY_SUM.swap(0, SeqCst) / latency_n;
         let frame_latency_avg =
             FRAME_LATENCY_SUM.swap(0, SeqCst) / FRAME_LATENCY_N.swap(0, SeqCst).max(1);
-        let busy = BUSY_US.swap(0, SeqCst) as f32 / elapsed_us * 100.0;
+        let busy_us = BUSY_US.swap(0, SeqCst);
+        let busy = busy_us as f32 / elapsed_us * 100.0;
+        let busy_per_section = busy_us / BUSY_N.swap(0, SeqCst).max(1);
+        let edge_rows = EDGE_ROWS.load(SeqCst);
+        let edge_mean = EDGE_SUM.load(SeqCst) as f32 / (edge_rows as f32 * PROCESS_WIDTH as f32).max(1.0);
         (total_incomplete, total_skipped, total_early, total_torn) = (
             total_incomplete + incomplete,
             total_skipped + skipped,
@@ -839,7 +963,7 @@ fn report_loop() -> ! {
             "{fps:6.1} fps | processed {processed}, dropped {incomplete} ({total_incomplete})) | \
              sections skipped {skipped} ({total_skipped}), early {early} ({total_early}), torn {torn} ({total_torn}) | \
              latency us: wake max {}, section avg {latency_avg} max {}, frame avg {frame_latency_avg} max {} | \
-             load {busy:.1}% | CSI errors {} (0x{:x})",
+             load {busy:.1}% ({busy_per_section} us/section) | edges {edge_rows} rows, mean {edge_mean:.2} | CSI errors {} (0x{:x})",
             WAKE_MAX.swap(0, SeqCst),
             LATENCY_MAX.swap(0, SeqCst),
             FRAME_LATENCY_MAX.swap(0, SeqCst),
@@ -853,138 +977,126 @@ fn report_loop() -> ! {
         if reports % PREVIEW_EVERY_REPORTS == 0 {
             PREVIEW_WANTED.store(true, SeqCst);
         }
-        if let Some(p) = PREVIEW.lock().unwrap().deref_mut().take() {
-            print_preview(&p);
+        if let Some((raw, edges)) = PREVIEW.lock().unwrap().deref_mut().take() {
+            print_preview("image", &raw, 1);
+            print_preview("edges", &edges, 2);
         }
     }
 }
 
 /// Low-resolution ASCII rendering of the frame, for checking focus/exposure over a serial console.
-fn print_preview(samples: &[u8; PREVIEW_COLS * PREVIEW_ROWS]) {
+fn print_preview(label: &str, samples: &[u8; PREVIEW_COLS * PREVIEW_ROWS], gain: usize) {
     const RAMP: &[u8] = b" .:-=+*#%@";
     let mut out = String::with_capacity((PREVIEW_COLS + 1) * PREVIEW_ROWS + 1);
     out.push('\n');
     for row in samples.chunks(PREVIEW_COLS) {
         out.extend(
             row.iter()
-                .map(|&p| RAMP[p as usize * (RAMP.len() - 1) / 255] as char),
+                .map(|&p| RAMP[(p as usize * gain).min(255) * (RAMP.len() - 1) / 255] as char),
         );
         out.push('\n');
     }
-    log::info!("preview:{out}");
+    log::info!("{label}:{out}");
 }
 
-pub struct SobelRowBuffers<const W: usize> {
-    // 3 rolling input rows (e.g., y-1, y, y+1)
-    rows: [[u8; W]; 3],
-    // Precomputed 1D horizontal smooth [1, 2, 1] for each of the 3 rows
-    h_smooth: [[u16; W]; 3],
-    // Precomputed 1D horizontal diff [-1, 0, 1] for each of the 3 rows
-    h_diff: [[i16; W]; 3],
-    // Ring indices mapping logical (-1, 0, +1) -> physical slot (0..2)
-    idx_prev: usize,
-    idx_curr: usize,
-    idx_next: usize,
-    rows_loaded: usize,
+/// Streaming 3x3 Sobel edge magnitude over the sections of a frame.
+///
+/// Rows are read directly from the frame buffer (no copy): when section k is processed, rows
+/// base-1 ..= base+R-2 (base = k * R) get their edges, which needs the input rows base-2 ..=
+/// base+R-1. The kernel takes 3 contiguous rows, so the two windows that start in the section above
+/// use `window`: its last two rows, copied at the end of that section (the next frame starts
+/// overwriting a section before the following one), followed by the first two rows of this one.
+pub struct SobelRows<const W: usize> {
+    window: CacheAligned<[[u8; W]; 4]>,
+    /// Section whose last two rows are in `window[0..2]`.
+    carry_from: Option<usize>,
+    out: CacheAligned<[u8; W]>,
 }
 
-impl<const W: usize> SobelRowBuffers<W> {
+impl<const W: usize> SobelRows<W> {
     pub const fn new() -> Self {
         Self {
-            rows: [[0; W]; 3],
-            h_smooth: [[0; W]; 3],
-            h_diff: [[0; W]; 3],
-            idx_prev: 0,
-            idx_curr: 1,
-            idx_next: 2,
-            rows_loaded: 0,
+            window: CacheAligned([[0; W]; 4]),
+            carry_from: None,
+            out: CacheAligned([0; W]),
         }
     }
 
-    pub fn reset_indices(&mut self) {
-        self.idx_prev = 0;
-        self.idx_curr = 1;
-        self.idx_next = 2;
-        self.rows_loaded = 0;
+    pub fn forget_carry(&mut self) {
+        self.carry_from = None;
     }
 
-    pub fn clear(&mut self) {
-        for l in self.rows.iter_mut() {
-            l.fill(0);
-        }
-        for l in self.h_smooth.iter_mut() {
-            l.fill(0);
-        }
-        for l in self.h_diff.iter_mut() {
-            l.fill(0);
-        }
-        self.reset_indices();
+    pub fn has_carry_from(&self, k: usize) -> bool {
+        self.carry_from == Some(k)
     }
 
-    #[inline]
-    fn compute_1d_row(src: &[u8; W], smooth: &mut [u16; W], diff: &mut [i16; W]) {
-        smooth[0] = (src[0] as u16) * 4;
-        diff[0] = 0;
-
-        for x in 1..W.saturating_sub(1) {
-            let left = src[x - 1] as i16;
-            let mid = src[x] as u16;
-            let right = src[x + 1] as i16;
-
-            smooth[x] = (left as u16) + 2 * mid + (right as u16);
-            diff[x] = right - left;
-        }
-
-        if W > 1 {
-            smooth[W - 1] = (src[W - 1] as u16) * 4;
-            diff[W - 1] = 0;
-        }
+    pub fn set_carry(&mut self, k: usize, second_last: &[u8; W], last: &[u8; W]) {
+        self.window[0] = *second_last;
+        self.window[1] = *last;
+        self.carry_from = Some(k);
     }
 
-    /// Push the next raw grayscale row of width `W`.
-    /// Once at least 3 rows have been pushed, writes the Sobel magnitude for the
-    /// middle row (`idx_curr`) into `out_mag` and returns `true`.
-    pub fn push_row(&mut self, incoming: &[u8; W], out_mag: &mut [u8; W]) -> bool {
-        // Rotate ring slots: old `prev` becomes new `next`
-        let slot = self.idx_prev;
-        self.rows[slot].copy_from_slice(incoming);
-        Self::compute_1d_row(
-            &self.rows[slot],
-            &mut self.h_smooth[slot],
-            &mut self.h_diff[slot],
-        );
-
-        self.idx_prev = self.idx_curr;
-        self.idx_curr = self.idx_next;
-        self.idx_next = slot;
-        self.rows_loaded += 1;
-
-        if self.rows_loaded < 3 {
-            return false;
+    /// Process section `k` (`rows` are image rows k*R .. (k+1)*R; `last`: it is the bottom of the
+    /// image). Calls `emit(y, magnitudes)` for each finished row, in order. The image border (top
+    /// and bottom rows, first and last column) is 0.
+    pub fn section<const R: usize>(
+        &mut self,
+        k: usize,
+        rows: &[[u8; W]; R],
+        last: bool,
+        mut emit: impl FnMut(usize, &[u8; W]),
+    ) {
+        let base = k * R;
+        if k == 0 {
+            self.out.fill(0);
+            emit(0, &self.out);
+        } else if self.has_carry_from(k - 1) {
+            self.window[2] = rows[0];
+            self.window[3] = rows[1];
+            for j in 0..2 {
+                sobel_row(self.window[j..j + 3].try_into().unwrap(), &mut self.out);
+                emit(base + j - 1, &self.out);
+            }
         }
-
-        let p = self.idx_prev;
-        let c = self.idx_curr;
-        let n = self.idx_next;
-
-        out_mag[0] = 0;
-        for x in 1..W.saturating_sub(1) {
-            // Sobel Gx = dx(y-1) + 2*dx(y) + dx(y+1)
-            let gx: i32 = (self.h_diff[p][x] as i32)
-                + 2 * (self.h_diff[c][x] as i32)
-                + (self.h_diff[n][x] as i32);
-
-            // Sobel Gy = sx(y+1) - sx(y-1)
-            let gy: i32 = (self.h_smooth[n][x] as i32) - (self.h_smooth[p][x] as i32);
-
-            // L1 approximation scaled down by 4 to fit u8 cleanly
-            let mag = (gx.unsigned_abs() + gy.unsigned_abs()) >> 2;
-            out_mag[x] = mag.min(255) as u8;
+        // Output row base + j - 1 from input rows j-2, j-1, j.
+        for j in 2..R {
+            sobel_row(rows[j - 2..=j].try_into().unwrap(), &mut self.out);
+            emit(base + j - 1, &self.out);
         }
-        if W > 1 {
-            out_mag[W - 1] = 0;
+        if last {
+            self.out.fill(0);
+            emit(base + R - 1, &self.out);
         }
-
-        true
+        self.set_carry(k, &rows[R - 2], &rows[R - 1]);
     }
+}
+
+/// One row of 3x3 Sobel edge magnitude, (|Gx| + |Gy|) / 4 saturated to 255, for the middle one
+/// of 3 contiguous rows. Separable form, vertical pass first: at column x, with
+///   s(x) = above + 2 at + below   (vertical smoothing),   d(x) = below - above   (derivative),
+///   Gx = s(x+1) - s(x-1),   Gy = d(x-1) + 2 d(x) + d(x+1) = e(x) + e(x+1), e(x) = d(x-1) + d(x).
+/// Each column's s, d and e are computed once and kept in registers; the loop is unrolled by 2 so
+/// that they do not have to be moved between registers. The 3 rows are read through one pointer.
+/// This is the kernel to replace with a SIMD (PIE) one.
+#[inline(never)]
+fn sobel_row<const W: usize>(src: &[[u8; W]; 3], out: &mut [u8; W]) {
+    const { assert!(W >= 4 && W % 2 == 0) };
+    let p = src.as_flattened();
+    let s = |x: usize| p[x] as i32 + 2 * p[W + x] as i32 + p[2 * W + x] as i32;
+    let d = |x: usize| p[2 * W + x] as i32 - p[x] as i32;
+    let mag = |gx: i32, gy: i32| ((gx.unsigned_abs() + gy.unsigned_abs()) >> 2).min(255) as u8;
+    // State at column x: s0 = s(x-1), s1 = s(x), d1 = d(x), e1 = e(x).
+    let (mut s0, mut s1, mut d1) = (s(0), s(1), d(1));
+    let mut e1 = d(0) + d1;
+    out[0] = 0;
+    for x in (1..W - 1).step_by(2) {
+        let (s2, d2) = (s(x + 1), d(x + 1));
+        let e2 = d1 + d2;
+        out[x] = mag(s2 - s0, e1 + e2);
+        let (s3, d3) = (s(x + 2), d(x + 2));
+        let e3 = d2 + d3;
+        out[x + 1] = mag(s3 - s1, e2 + e3);
+        (s0, s1, d1, e1) = (s2, s3, d3, e3);
+    }
+    out[W - 1] = 0;
 }
