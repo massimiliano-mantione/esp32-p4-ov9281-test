@@ -48,7 +48,7 @@ use core::cell::UnsafeCell;
 use core::ffi::{c_void, CStr};
 use core::num::NonZeroU32;
 use core::ptr;
-use core::sync::atomic::{AtomicBool, AtomicPtr, AtomicU32, Ordering::SeqCst};
+use core::sync::atomic::{AtomicBool, AtomicPtr, AtomicU32, Ordering::Relaxed, Ordering::SeqCst};
 use std::ops::DerefMut;
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
@@ -375,8 +375,9 @@ const _: () = assert!(
 /// bottom half of the frame, `0..SECTIONS` the whole frame. Edges are computed for every row whose
 /// 3x3 neighbourhood is in these sections (plus the zeroed top/bottom image border rows).
 const SOBEL_SECTIONS: core::ops::Range<usize> = SECTIONS / 2..SECTIONS;
-/// Stack of the processing task (`FrameState` lives on it).
-const PROCESSING_STACK: usize = 16 * 1024;
+/// Stack of the processing task: `FrameState` (~10 KB) lives on it, and the startup kernel
+/// check/benchmark need ~7 KB more.
+const PROCESSING_STACK: usize = 24 * 1024;
 
 type Row = [u8; PROCESS_WIDTH];
 
@@ -423,8 +424,19 @@ fn byte_sum(bytes: &[u8]) -> u32 {
     total
 }
 
+/// Preview row (band) of image row `y`.
 fn preview_row(y: usize) -> usize {
     y * PREVIEW_ROWS / HEIGHT as usize
+}
+
+/// Image row sampled for preview row `r`: the middle of its band.
+fn preview_y(r: usize) -> usize {
+    r * HEIGHT as usize / PREVIEW_ROWS + HEIGHT as usize / (2 * PREVIEW_ROWS)
+}
+
+/// Image column sampled for preview column `c`: the middle of its cell.
+fn preview_x(c: usize) -> usize {
+    c * WIDTH as usize / PREVIEW_COLS + WIDTH as usize / (2 * PREVIEW_COLS)
 }
 
 /// Results accumulated over the sections of one frame.
@@ -473,11 +485,13 @@ impl FrameState {
                 // Consume one row of edge magnitudes (here: just a frame statistic).
                 *edge_sum += byte_sum(mag);
                 *edge_rows += 1;
-                if *want_preview {
-                    // Maximum over each preview cell, so that thin edges are not missed.
+                if *want_preview && y == preview_y(preview_row(y)) {
+                    // On the row sampled by the image preview, the maximum over each cell's
+                    // width, so that thin (vertical) edges are not missed. Only on that row: the
+                    // preview frame must not be slower than the others, or it would be dropped.
                     let cells = &mut edge_preview[preview_row(y) * PREVIEW_COLS..][..PREVIEW_COLS];
                     for (cell, px) in cells.iter_mut().zip(mag.chunks(PROCESS_WIDTH / PREVIEW_COLS)) {
-                        *cell = px.iter().fold(*cell, |a, &b| a.max(b));
+                        *cell = px.iter().fold(0, |a, &b| a.max(b));
                     }
                 }
             });
@@ -486,9 +500,9 @@ impl FrameState {
         if self.want_preview {
             let base = k * SECTION_BYTES;
             for r in 0..PREVIEW_ROWS {
-                let y = r * HEIGHT as usize / PREVIEW_ROWS + HEIGHT as usize / (2 * PREVIEW_ROWS);
+                let y = preview_y(r);
                 for c in 0..PREVIEW_COLS {
-                    let x = c * WIDTH as usize / PREVIEW_COLS + WIDTH as usize / (2 * PREVIEW_COLS);
+                    let x = preview_x(c);
                     if let Some(&p) = (y * WIDTH as usize + x)
                         .checked_sub(base)
                         .and_then(|o| pixels.get(o))
@@ -587,29 +601,82 @@ fn process_section(k: usize, ready_at: u32, frame: &mut FrameState) {
 }
 
 
-/// Log the cost of the edge kernel and of the row consumer, in CPU cycles per pixel, measured on
+/// Compare the PIE kernel with the scalar one on pseudo-random rows and on extreme patterns (which
+/// reach the saturation); fall back to the scalar kernel if they differ.
+#[inline(never)] // its buffers must not stay on the processing task's stack
+fn check_pie_kernel() {
+    let mut src = CacheAligned([[0u8; PROCESS_WIDTH]; 3]);
+    let (mut expected, mut got) = (CacheAligned([0u8; PROCESS_WIDTH]), CacheAligned([0u8; PROCESS_WIDTH]));
+    let mut scratch: PieScratch<PROCESS_WIDTH> = CacheAligned([[0; PROCESS_WIDTH]; 3]);
+    let mut seed = 0x2545_f491u32;
+    let mut mismatches = 0;
+    for case in 0..200 {
+        for (r, row) in src.iter_mut().enumerate() {
+            for (x, p) in row.iter_mut().enumerate() {
+                seed ^= seed << 13;
+                seed ^= seed >> 17;
+                seed ^= seed << 5;
+                *p = match case % 4 {
+                    0 => (seed >> 24) as u8,                                  // noise
+                    1 => if (seed >> 28) & 1 == 0 { 0 } else { 255 },        // extreme noise
+                    2 => if (x / 3 + r) % 2 == 0 { 0 } else { 255 },         // stripes
+                    _ => (x as u32 * 255 / PROCESS_WIDTH as u32) as u8 ^ (r as u8 * 85), // ramps
+                };
+            }
+        }
+        sobel_row(&src, &mut expected);
+        got.fill(0xaa);
+        sobel_row_simd(&src, &mut got, &mut scratch);
+        for x in 0..PROCESS_WIDTH {
+            if got[x] != expected[x] {
+                if mismatches < 8 {
+                    log::error!("PIE kernel mismatch: case {case} x {x}: {} instead of {}", got[x], expected[x]);
+                }
+                mismatches += 1;
+            }
+        }
+    }
+    if mismatches == 0 {
+        log::info!("PIE edge kernel matches the scalar one (200 rows)");
+    } else {
+        log::error!("PIE edge kernel: {mismatches} mismatching pixels: using the scalar kernel");
+        USE_PIE.store(false, SeqCst);
+    }
+}
+
+/// Log the cost of the edge kernels and of the row consumer, in CPU cycles per pixel, measured on
 /// the frame buffer (before streaming starts, so without DMA traffic).
+#[inline(never)] // its buffers must not stay on the processing task's stack
 fn benchmark_kernel() {
     let cpu_mhz = sys::CONFIG_ESP_DEFAULT_CPU_FREQ_MHZ as f32;
     let cycles_per_px = |us: u32, rows: usize| us as f32 * cpu_mhz / (rows * PROCESS_WIDTH) as f32;
     let rows = unsafe { frame_rows(0, SECTION_ROWS) };
     let mut out = CacheAligned([0u8; PROCESS_WIDTH]);
-    msync(FRAME_BUF.load(SeqCst), SECTION_BYTES, MSYNC_M2C);
-    let t = now_us();
-    for j in 2..SECTION_ROWS {
-        sobel_row(rows[j - 2..=j].try_into().unwrap(), &mut out);
-        core::hint::black_box(&mut out);
-    }
-    let kernel = cycles_per_px(now_us().wrapping_sub(t), SECTION_ROWS - 2);
+    let mut scratch: PieScratch<PROCESS_WIDTH> = CacheAligned([[0; PROCESS_WIDTH]; 3]);
+    let mut time = |f: &mut dyn FnMut(&[[u8; PROCESS_WIDTH]; 3], &mut CacheAligned<[u8; PROCESS_WIDTH]>)| {
+        msync(FRAME_BUF.load(SeqCst), SECTION_BYTES, MSYNC_M2C);
+        let t = now_us();
+        for j in 2..SECTION_ROWS {
+            f(rows[j - 2..=j].try_into().unwrap(), &mut out);
+            core::hint::black_box(&mut out);
+        }
+        cycles_per_px(now_us().wrapping_sub(t), SECTION_ROWS - 2)
+    };
+    let scalar = time(&mut |src, out| sobel_row(src, out));
+    let simd = time(&mut |src, out| sobel_row_simd(src, out, &mut scratch));
     let t = now_us();
     for _ in 0..SECTION_ROWS {
         core::hint::black_box(byte_sum(core::hint::black_box(&out[..])));
     }
     let sum = cycles_per_px(now_us().wrapping_sub(t), SECTION_ROWS);
-    log::info!("edge kernel {kernel:.1} cycles/px, row sum {sum:.1} cycles/px");
+    log::info!(
+        "edge kernel cycles/px: scalar {scalar:.1}, PIE {simd:.2} (in use: {}); row sum {sum:.1}",
+        if USE_PIE.load(SeqCst) { "PIE" } else { "scalar" }
+    );
 }
 
 fn processing_task() {
+    check_pie_kernel();
     benchmark_kernel();
     PROCESSING_TASK.store(
         unsafe { sys::xTaskGetCurrentTaskHandle() } as *mut c_void,
@@ -1011,6 +1078,7 @@ pub struct SobelRows<const W: usize> {
     /// Section whose last two rows are in `window[0..2]`.
     carry_from: Option<usize>,
     out: CacheAligned<[u8; W]>,
+    scratch: PieScratch<W>,
 }
 
 impl<const W: usize> SobelRows<W> {
@@ -1019,6 +1087,7 @@ impl<const W: usize> SobelRows<W> {
             window: CacheAligned([[0; W]; 4]),
             carry_from: None,
             out: CacheAligned([0; W]),
+            scratch: CacheAligned([[0; W]; 3]),
         }
     }
 
@@ -1054,13 +1123,13 @@ impl<const W: usize> SobelRows<W> {
             self.window[2] = rows[0];
             self.window[3] = rows[1];
             for j in 0..2 {
-                sobel_row(self.window[j..j + 3].try_into().unwrap(), &mut self.out);
+                edge_row(self.window[j..j + 3].try_into().unwrap(), &mut self.out, &mut self.scratch);
                 emit(base + j - 1, &self.out);
             }
         }
         // Output row base + j - 1 from input rows j-2, j-1, j.
         for j in 2..R {
-            sobel_row(rows[j - 2..=j].try_into().unwrap(), &mut self.out);
+            edge_row(rows[j - 2..=j].try_into().unwrap(), &mut self.out, &mut self.scratch);
             emit(base + j - 1, &self.out);
         }
         if last {
@@ -1071,13 +1140,51 @@ impl<const W: usize> SobelRows<W> {
     }
 }
 
+/// Scratch of `sobel_row_pie`: it needs 2 * (W + 16) lanes, which 3 * W holds for W >= 32
+/// (array lengths cannot be computed from a generic parameter).
+type PieScratch<const W: usize> = CacheAligned<[[i16; W]; 3]>;
+
+extern "C" {
+    /// `components/sobel_pie/sobel_pie.S`: same result as `sobel_row`, with the PIE SIMD
+    /// instructions. `rows` (3 contiguous rows), `out` and `scratch` must be 16-byte aligned,
+    /// `w` a multiple of 16.
+    fn sobel_row_pie(rows: *const u8, out: *mut u8, scratch: *mut i16, w: u32);
+}
+
+/// Use the PIE kernel; cleared at startup if it does not match `sobel_row` (see `check_pie_kernel`).
+static USE_PIE: AtomicBool = AtomicBool::new(true);
+
+fn sobel_row_simd<const W: usize>(
+    src: &[[u8; W]; 3],
+    out: &mut CacheAligned<[u8; W]>,
+    scratch: &mut PieScratch<W>,
+) {
+    const { assert!(W >= 32 && W % 16 == 0) };
+    debug_assert_eq!(src.as_ptr() as usize % 16, 0);
+    unsafe { sobel_row_pie(src.as_ptr().cast(), out.as_mut_ptr(), scratch.as_mut_ptr().cast(), W as u32) };
+}
+
+/// One row of edge magnitudes, with the PIE kernel if it passed its startup check.
+#[inline]
+fn edge_row<const W: usize>(
+    src: &[[u8; W]; 3],
+    out: &mut CacheAligned<[u8; W]>,
+    scratch: &mut PieScratch<W>,
+) {
+    if USE_PIE.load(Relaxed) {
+        sobel_row_simd(src, out, scratch);
+    } else {
+        sobel_row(src, out);
+    }
+}
+
 /// One row of 3x3 Sobel edge magnitude, (|Gx| + |Gy|) / 4 saturated to 255, for the middle one
 /// of 3 contiguous rows. Separable form, vertical pass first: at column x, with
 ///   s(x) = above + 2 at + below   (vertical smoothing),   d(x) = below - above   (derivative),
 ///   Gx = s(x+1) - s(x-1),   Gy = d(x-1) + 2 d(x) + d(x+1) = e(x) + e(x+1), e(x) = d(x-1) + d(x).
 /// Each column's s, d and e are computed once and kept in registers; the loop is unrolled by 2 so
 /// that they do not have to be moved between registers. The 3 rows are read through one pointer.
-/// This is the kernel to replace with a SIMD (PIE) one.
+/// Reference for (and fallback of) the PIE kernel `sobel_row_simd`.
 #[inline(never)]
 fn sobel_row<const W: usize>(src: &[[u8; W]; 3], out: &mut [u8; W]) {
     const { assert!(W >= 4 && W % 2 == 0) };
