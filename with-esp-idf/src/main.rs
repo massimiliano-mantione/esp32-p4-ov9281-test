@@ -48,8 +48,7 @@ use core::cell::UnsafeCell;
 use core::ffi::{c_void, CStr};
 use core::num::NonZeroU32;
 use core::ptr;
-use core::sync::atomic::{AtomicBool, AtomicPtr, AtomicU32, Ordering::Relaxed, Ordering::SeqCst};
-use std::ops::DerefMut;
+use core::sync::atomic::{AtomicBool, AtomicPtr, AtomicU32, Ordering::SeqCst};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
@@ -57,6 +56,9 @@ use esp_idf_svc::hal::cpu::Core;
 use esp_idf_svc::hal::interrupt;
 use esp_idf_svc::hal::task::{self, thread::ThreadSpawnConfiguration};
 use esp_idf_svc::sys::{self, esp, EspError};
+
+mod ring;
+use ring::{RingEncoder, RingGeometry};
 
 // ---------------------------------------------------------------------------------------------
 // Board configuration (ESP32-P4-Function-EV-Board style CSI connector wiring).
@@ -332,16 +334,17 @@ static FRAME_LATENCY_SUM: AtomicU32 = AtomicU32::new(0);
 static FRAME_LATENCY_N: AtomicU32 = AtomicU32::new(0);
 static BUSY_US: AtomicU32 = AtomicU32::new(0);
 static BUSY_N: AtomicU32 = AtomicU32::new(0); // sections processed (BUSY_US is their total time)
-// Sum of the edge magnitudes and number of edge rows of the last processed frame.
-static EDGE_SUM: AtomicU32 = AtomicU32::new(0);
-static EDGE_ROWS: AtomicU32 = AtomicU32::new(0);
+static ENCODE_US: AtomicU32 = AtomicU32::new(0); // ring encoding time of the processed frames
+static STRETCH: AtomicU32 = AtomicU32::new(0); // gray stretch range of the last frame: lo | hi << 16
 
 const PREVIEW_COLS: usize = 64;
 const PREVIEW_ROWS: usize = 24;
 static PREVIEW_WANTED: AtomicBool = AtomicBool::new(false);
-/// (raw image, edge magnitude) samples of one frame.
-static PREVIEW: Mutex<Option<([u8; PREVIEW_COLS * PREVIEW_ROWS], [u8; PREVIEW_COLS * PREVIEW_ROWS])>> =
-    Mutex::new(None);
+type PreviewSamples = [u8; PREVIEW_COLS * PREVIEW_ROWS];
+/// Samples of one frame: raw image, and encoded ring gray level and gradient (`OUTSIDE` if the
+/// sample is not in the ring).
+static PREVIEW: Mutex<Option<(PreviewSamples, PreviewSamples, PreviewSamples)>> = Mutex::new(None);
+const OUTSIDE: u8 = 255;
 
 const MSYNC_M2C: i32 = 1 << 3; // ESP_CACHE_MSYNC_FLAG_DIR_M2C: invalidate, next reads come from memory
 const MSYNC_C2M_INVALIDATE: i32 = (1 << 2) | (1 << 0); // write back, then invalidate
@@ -368,66 +371,21 @@ const PROCESS_WIDTH: usize = WIDTH as usize;
 /// Image rows in one section.
 const SECTION_ROWS: usize = SECTION_BYTES / PROCESS_WIDTH;
 const _: () = assert!(
-    SECTION_BYTES % PROCESS_WIDTH == 0 && SECTION_ROWS >= 2,
-    "sections must hold at least 2 whole rows"
+    SECTION_BYTES % PROCESS_WIDTH == 0 && SECTION_ROWS % RING_BIN == 0,
+    "sections must hold whole rows, and whole pairs of rows when binning"
 );
-/// Sections the edge detector runs on (0 = top of the image): `SECTIONS / 2..SECTIONS` is the
-/// bottom half of the frame, `0..SECTIONS` the whole frame. Edges are computed for every row whose
-/// 3x3 neighbourhood is in these sections (plus the zeroed top/bottom image border rows).
-const SOBEL_SECTIONS: core::ops::Range<usize> = SECTIONS / 2..SECTIONS;
-/// Stack of the processing task: `FrameState` (~10 KB) lives on it, and the startup kernel
-/// check/benchmark need ~7 KB more.
-const PROCESSING_STACK: usize = 24 * 1024;
 
-type Row = [u8; PROCESS_WIDTH];
-
-/// A value aligned to (and padded to a multiple of) a cache line, e.g. a row buffer: whole cache
-/// lines can be loaded/flushed for it, and 128-bit SIMD loads/stores of it are always aligned.
-#[derive(Clone, Copy)]
-#[repr(C, align(64))] // must be a literal: kept equal to CACHE_LINE by the assertion below
-pub struct CacheAligned<T>(pub T);
-const _: () = assert!(core::mem::align_of::<CacheAligned<u8>>() == CACHE_LINE);
-
-impl<T> core::ops::Deref for CacheAligned<T> {
-    type Target = T;
-    fn deref(&self) -> &T {
-        &self.0
-    }
-}
-impl<T> core::ops::DerefMut for CacheAligned<T> {
-    fn deref_mut(&mut self) -> &mut T {
-        &mut self.0
-    }
-}
-
-/// Rows `first..first + n` of the frame buffer, read directly (no cache maintenance).
-///
-/// # Safety
-/// The rows must be complete and not being overwritten while the returned slice is used.
-unsafe fn frame_rows<'a>(first: usize, n: usize) -> &'a [Row] {
-    let p = FRAME_BUF.load(SeqCst).add(first * PROCESS_WIDTH) as *const Row;
-    core::slice::from_raw_parts(p, n)
-}
-
-/// Sum of bytes, a 32-bit word (2 bytes per 16-bit lane) at a time: about 4x faster than byte by
-/// byte on aligned data such as a `CacheAligned` row.
-fn byte_sum(bytes: &[u8]) -> u32 {
-    let (head, words, tail) = unsafe { bytes.align_to::<u32>() };
-    let mut total: u32 = head.iter().chain(tail).map(|&b| b as u32).sum();
-    // A 16-bit lane takes 2 * 255 per word: flush the lanes every 128 words, before they overflow.
-    for chunk in words.chunks(128) {
-        let lanes = chunk
-            .iter()
-            .fold(0u32, |acc, &w| acc + (w & 0x00ff_00ff) + ((w >> 8) & 0x00ff_00ff));
-        total += (lanes & 0xffff) + (lanes >> 16);
-    }
-    total
-}
-
-/// Preview row (band) of image row `y`.
-fn preview_row(y: usize) -> usize {
-    y * PREVIEW_ROWS / HEIGHT as usize
-}
+/// Extra binning of the encoded ring (1, or 2 for 2x2 blocks of the 640x400 image).
+const RING_BIN: usize = 2;
+/// The useful annulus, in pixels of the 640x400 image, for a 180-degree fisheye whose image circle
+/// just fits the 400 rows (r = 200 px at 90 degrees from the vertical) with the lens 5 cm above the
+/// floor. Outside r_out: beyond ~86 degrees (> ~70 cm away), useless (and the filters need 2
+/// binned rows of margin at the top and bottom of the image). Inside r_in: the robot itself (its
+/// 3 cm block, 2 cm below the lens, hides the floor up to ~68 degrees on the sides, ~74 at the
+/// corners; less at the front slope). To be adjusted to the real lens and mounting.
+const RING: RingGeometry = RingGeometry { cx: 320.0, cy: 200.0, r_in: 120.0, r_out: 196.0 };
+/// Stack of the processing task.
+const PROCESSING_STACK: usize = 16 * 1024;
 
 /// Image row sampled for preview row `r`: the middle of its band.
 fn preview_y(r: usize) -> usize {
@@ -443,59 +401,26 @@ fn preview_x(c: usize) -> usize {
 struct FrameState {
     complete: bool,
 
-    sobel: SobelRows<PROCESS_WIDTH>,
-    /// Sum of the edge magnitudes and number of edge rows produced in this frame.
-    edge_sum: u32,
-    edge_rows: u32,
+    encoder: RingEncoder,
+    encode_us: u32,
 
     want_preview: bool,
-    preview: [u8; PREVIEW_COLS * PREVIEW_ROWS],
-    edge_preview: [u8; PREVIEW_COLS * PREVIEW_ROWS],
+    preview: PreviewSamples,
 }
 
 impl FrameState {
     fn start(&mut self) {
         self.complete = true;
-        self.sobel.forget_carry();
-        self.edge_sum = 0;
-        self.edge_rows = 0;
+        self.encoder.start_frame();
+        self.encode_us = 0;
         self.want_preview = PREVIEW_WANTED.load(SeqCst);
-        if self.want_preview {
-            self.edge_preview.fill(0);
-        }
     }
 
-    /// The application's per-section work: Sobel edge magnitude, and preview sampling.
+    /// The application's per-section work: ring encoding, and preview sampling.
     fn process(&mut self, k: usize, pixels: &[u8]) {
-        if SOBEL_SECTIONS.contains(&k) {
-            if k > 0 && !self.sobel.has_carry_from(k - 1) {
-                // First processed section of the frame: take the 2 rows above it from the
-                // previous section, which is complete and (being 1 row ahead of this section in
-                // the overwrite order) has been overwritten for at most a row time less.
-                let first = k * SECTION_ROWS - 2;
-                let p = unsafe { FRAME_BUF.load(SeqCst).add(first * PROCESS_WIDTH) };
-                msync(p, 2 * PROCESS_WIDTH, MSYNC_M2C);
-                let rows = unsafe { frame_rows(first, 2) };
-                self.sobel.set_carry(k - 1, &rows[0], &rows[1]);
-            }
-
-            let rows: &[Row; SECTION_ROWS] = pixels.as_chunks().0.try_into().unwrap();
-            let Self { sobel, edge_sum, edge_rows, want_preview, edge_preview, .. } = self;
-            sobel.section(k, rows, k == SECTIONS - 1, |y, mag| {
-                // Consume one row of edge magnitudes (here: just a frame statistic).
-                *edge_sum += byte_sum(mag);
-                *edge_rows += 1;
-                if *want_preview && y == preview_y(preview_row(y)) {
-                    // On the row sampled by the image preview, the maximum over each cell's
-                    // width, so that thin (vertical) edges are not missed. Only on that row: the
-                    // preview frame must not be slower than the others, or it would be dropped.
-                    let cells = &mut edge_preview[preview_row(y) * PREVIEW_COLS..][..PREVIEW_COLS];
-                    for (cell, px) in cells.iter_mut().zip(mag.chunks(PROCESS_WIDTH / PREVIEW_COLS)) {
-                        *cell = px.iter().fold(0, |a, &b| a.max(b));
-                    }
-                }
-            });
-        }
+        let t = now_us();
+        self.encoder.push_rows(k * SECTION_ROWS, pixels);
+        self.encode_us += now_us().wrapping_sub(t);
 
         if self.want_preview {
             let base = k * SECTION_BYTES;
@@ -507,7 +432,7 @@ impl FrameState {
                         .checked_sub(base)
                         .and_then(|o| pixels.get(o))
                     {
-                        self.preview[r * PREVIEW_COLS + c] = p;
+                        self.preview[r * PREVIEW_COLS + c] = p.min(OUTSIDE - 1);
                     }
                 }
             }
@@ -515,16 +440,38 @@ impl FrameState {
     }
 
     fn finish(&mut self) {
+        if !self.encoder.finish_frame() {
+            return; // cannot happen when all sections were processed
+        }
         PROCESSED.fetch_add(1, SeqCst);
-        EDGE_SUM.store(self.edge_sum, SeqCst);
-        EDGE_ROWS.store(self.edge_rows, SeqCst);
+        ENCODE_US.fetch_add(self.encode_us, SeqCst);
+        let s = &self.encoder.stretch;
+        STRETCH.store(s.lo as u32 | (s.hi as u32) << 16, SeqCst);
         if self.want_preview {
             if let Ok(mut p) = PREVIEW.try_lock() {
-                *p = Some((self.preview, self.edge_preview));
+                let (gray, gradient) = ring_preview(&self.encoder);
+                *p = Some((self.preview, gray, gradient));
                 PREVIEW_WANTED.store(false, SeqCst);
             }
         }
     }
+}
+
+/// Samples of the encoded ring at the preview points: gray level (0..15) and gradient magnitude
+/// (|dx| + |dy|, 0..62, companded), or `OUTSIDE`.
+fn ring_preview(encoder: &RingEncoder) -> (PreviewSamples, PreviewSamples) {
+    let (mut gray, mut gradient) = ([OUTSIDE; PREVIEW_COLS * PREVIEW_ROWS], [OUTSIDE; PREVIEW_COLS * PREVIEW_ROWS]);
+    let b = encoder.bin();
+    for r in 0..PREVIEW_ROWS {
+        for c in 0..PREVIEW_COLS {
+            if let Some(p) = encoder.pixel(preview_x(c) / b, preview_y(r) / b) {
+                let (dx, dy, level) = ring::decode(p);
+                gray[r * PREVIEW_COLS + c] = level;
+                gradient[r * PREVIEW_COLS + c] = (dx.unsigned_abs() + dy.unsigned_abs()).min(62);
+            }
+        }
+    }
+    (gray, gradient)
 }
 
 /// Write the marker into the last cache line of every section. Only valid between the moment all
@@ -601,95 +548,103 @@ fn process_section(k: usize, ready_at: u32, frame: &mut FrameState) {
 }
 
 
-/// Compare the PIE kernel with the scalar one on pseudo-random rows and on extreme patterns (which
-/// reach the saturation); fall back to the scalar kernel if they differ.
-#[inline(never)] // its buffers must not stay on the processing task's stack
-fn check_pie_kernel() {
-    let mut src = CacheAligned([[0u8; PROCESS_WIDTH]; 3]);
-    let (mut expected, mut got) = (CacheAligned([0u8; PROCESS_WIDTH]), CacheAligned([0u8; PROCESS_WIDTH]));
-    let mut scratch: PieScratch<PROCESS_WIDTH> = CacheAligned([[0; PROCESS_WIDTH]; 3]);
+/// Check the PIE ring encoder against its scalar reference on synthetic frames: both bin factors,
+/// noise, extreme 0/255 patterns (saturated derivatives) and non-trivial gains and parameters.
+#[inline(never)]
+fn check_ring_encoder() -> bool {
+    const W: usize = 192;
+    const H: usize = 96;
+    let Some(mut raw) = ring::InternalBuf::<u8>::zeroed(W * H) else {
+        log::error!("ring encoder check: out of memory");
+        return false;
+    };
     let mut seed = 0x2545_f491u32;
-    let mut mismatches = 0;
-    for case in 0..200 {
-        for (r, row) in src.iter_mut().enumerate() {
-            for (x, p) in row.iter_mut().enumerate() {
-                seed ^= seed << 13;
-                seed ^= seed >> 17;
-                seed ^= seed << 5;
-                *p = match case % 4 {
-                    0 => (seed >> 24) as u8,                                  // noise
-                    1 => if (seed >> 28) & 1 == 0 { 0 } else { 255 },        // extreme noise
-                    2 => if (x / 3 + r) % 2 == 0 { 0 } else { 255 },         // stripes
-                    _ => (x as u32 * 255 / PROCESS_WIDTH as u32) as u8 ^ (r as u8 * 85), // ramps
+    let mut rnd = move || {
+        seed ^= seed << 13;
+        seed ^= seed >> 17;
+        seed ^= seed << 5;
+        seed
+    };
+    let geometry = RingGeometry { cx: 96.0, cy: 48.0, r_in: 12.0, r_out: 40.0 };
+    let mut all_ok = true;
+    for case in 0..6 {
+        let bin = 1 + case % 2;
+        for y in 0..H {
+            for x in 0..W {
+                let r = ((x as f32 - 96.0).powi(2) + (y as f32 - 48.0).powi(2)).sqrt();
+                raw[y * W + x] = match case / 2 {
+                    0 => ((rnd() >> 29) as f32 + 40.0 + 120.0 * (r > 30.0 && r < 34.0) as u8 as f32
+                        + 30.0 * ((x / 7 + y / 5) % 2) as f32) as u8, // noisy dark floor, a bright ring, a checkerboard
+                    1 => if (rnd() >> 30) == 0 { 255 } else { 0 }, // extreme noise: saturates everything
+                    _ => (rnd() >> 24) as u8,                         // full-range noise
                 };
             }
         }
-        sobel_row(&src, &mut expected);
-        got.fill(0xaa);
-        sobel_row_simd(&src, &mut got, &mut scratch);
-        for x in 0..PROCESS_WIDTH {
-            if got[x] != expected[x] {
-                if mismatches < 8 {
-                    log::error!("PIE kernel mismatch: case {case} x {x}: {} instead of {}", got[x], expected[x]);
-                }
-                mismatches += 1;
+        let mut encoder = match RingEncoder::new(W, H, bin, geometry) {
+            Ok(e) => e,
+            Err(e) => {
+                log::error!("ring encoder check: {e}");
+                return false;
             }
+        };
+        encoder.set_radial_gain(|r| 0.5 + 3.0 * (r * 0.37).sin().abs());
+        (encoder.stretch.lo, encoder.stretch.hi) = [(300.0, 3000.0), (0.0, 256.0), (2000.0, 9000.0)][case / 2];
+        if case >= 4 {
+            encoder.companding = ring::Companding { knee: 4000, fine: 30, coarse: 10 };
+        }
+        encoder.update_params();
+        encoder.start_frame();
+        encoder.push_rows(0, &raw[..40 * W]); // in 2 parts, as sections would come
+        encoder.push_rows(40, &raw[40 * W..]);
+        let mismatches = encoder.check_against_reference(&raw);
+        if mismatches > 0 {
+            log::error!("ring encoder check case {case} (bin {bin}): {mismatches} of {} pixels differ", encoder.pixels());
+            all_ok = false;
+        }
+        if !encoder.finish_frame() {
+            log::error!("ring encoder check case {case}: frame incomplete");
+            all_ok = false;
         }
     }
-    if mismatches == 0 {
-        log::info!("PIE edge kernel matches the scalar one (200 rows)");
-    } else {
-        log::error!("PIE edge kernel: {mismatches} mismatching pixels: using the scalar kernel");
-        USE_PIE.store(false, SeqCst);
+    if all_ok {
+        log::info!("ring encoder (PIE) matches its scalar reference (6 synthetic frames)");
     }
+    all_ok
 }
 
-/// Log the cost of the edge kernels and of the row consumer, in CPU cycles per pixel, measured on
-/// the frame buffer (before streaming starts, so without DMA traffic).
-#[inline(never)] // its buffers must not stay on the processing task's stack
-fn benchmark_kernel() {
-    let cpu_mhz = sys::CONFIG_ESP_DEFAULT_CPU_FREQ_MHZ as f32;
-    let cycles_per_px = |us: u32, rows: usize| us as f32 * cpu_mhz / (rows * PROCESS_WIDTH) as f32;
-    let rows = unsafe { frame_rows(0, SECTION_ROWS) };
-    let mut out = CacheAligned([0u8; PROCESS_WIDTH]);
-    let mut scratch: PieScratch<PROCESS_WIDTH> = CacheAligned([[0; PROCESS_WIDTH]; 3]);
-    let mut time = |f: &mut dyn FnMut(&[[u8; PROCESS_WIDTH]; 3], &mut CacheAligned<[u8; PROCESS_WIDTH]>)| {
-        msync(FRAME_BUF.load(SeqCst), SECTION_BYTES, MSYNC_M2C);
-        let t = now_us();
-        for j in 2..SECTION_ROWS {
-            f(rows[j - 2..=j].try_into().unwrap(), &mut out);
-            core::hint::black_box(&mut out);
-        }
-        cycles_per_px(now_us().wrapping_sub(t), SECTION_ROWS - 2)
-    };
-    let scalar = time(&mut |src, out| sobel_row(src, out));
-    let simd = time(&mut |src, out| sobel_row_simd(src, out, &mut scratch));
+/// Time the ring encoder on a whole frame of the frame buffer (before streaming starts).
+#[inline(never)]
+fn benchmark_ring_encoder(encoder: &mut RingEncoder) {
+    let buf = FRAME_BUF.load(SeqCst);
+    msync(buf, FRAME_BYTES, MSYNC_M2C);
     let t = now_us();
-    for _ in 0..SECTION_ROWS {
-        core::hint::black_box(byte_sum(core::hint::black_box(&out[..])));
+    encoder.start_frame();
+    for k in 0..SECTIONS {
+        let section = unsafe { core::slice::from_raw_parts(buf.add(k * SECTION_BYTES), SECTION_BYTES) };
+        encoder.push_rows(k * SECTION_ROWS, section);
     }
-    let sum = cycles_per_px(now_us().wrapping_sub(t), SECTION_ROWS);
-    log::info!(
-        "edge kernel cycles/px: scalar {scalar:.1}, PIE {simd:.2} (in use: {}); row sum {sum:.1}",
-        if USE_PIE.load(SeqCst) { "PIE" } else { "scalar" }
-    );
+    let us = now_us().wrapping_sub(t);
+    let cycles = us as f32 * sys::CONFIG_ESP_DEFAULT_CPU_FREQ_MHZ as f32 / encoder.pixels() as f32;
+    log::info!("ring encoder: {us} us per frame ({cycles:.1} cycles per output pixel)");
+    msync(buf, FRAME_BYTES, MSYNC_M2C);
+    let frame = unsafe { core::slice::from_raw_parts(buf, FRAME_BYTES) };
+    let [bin, hpass, encode, bin_hot] = encoder.profile(frame, now_us);
+    log::info!("ring encoder profile, us: bin {bin} (cache hot {bin_hot}), horizontal {hpass}, encode {encode}");
 }
 
-fn processing_task() {
-    check_pie_kernel();
-    benchmark_kernel();
+fn processing_task(mut encoder: RingEncoder) {
+    check_ring_encoder();
+    benchmark_ring_encoder(&mut encoder);
     PROCESSING_TASK.store(
         unsafe { sys::xTaskGetCurrentTaskHandle() } as *mut c_void,
         SeqCst,
     );
     let mut frame = FrameState {
         complete: false,
-        sobel: SobelRows::new(),
-        edge_sum: 0,
-        edge_rows: 0,
+        encoder,
+        encode_us: 0,
         want_preview: false,
         preview: [0; PREVIEW_COLS * PREVIEW_ROWS],
-        edge_preview: [0; PREVIEW_COLS * PREVIEW_ROWS],
     };
     // Next section to process (number as in READY, not wrapping); starts at the first frame boundary.
     let mut next: Option<u64> = None;
@@ -806,6 +761,20 @@ fn run() -> Result<(), EspError> {
     FRAME_BUF.store(buf, SeqCst);
     log::info!(
         "frame buffer {buf:p} in internal RAM ({FRAME_BYTES} B; largest free block was {before} B, now {} B)",
+        largest()
+    );
+
+    // ---- Ring encoder (its buffers too, while internal RAM is not fragmented) -----------------
+    let encoder = RingEncoder::new(WIDTH as usize, HEIGHT as usize, RING_BIN, RING).map_err(|e| {
+        log::error!("{e}");
+        EspError::from_infallible::<{ sys::ESP_ERR_NO_MEM }>()
+    })?;
+    log::info!(
+        "ring encoder: {:?}, bin {RING_BIN}: {} output rows, {} pixels, {} B of internal RAM (largest free block now {} B)",
+        encoder.geometry(),
+        encoder.rows().len(),
+        encoder.pixels(),
+        encoder.memory(),
         largest()
     );
 
@@ -936,7 +905,7 @@ fn run() -> Result<(), EspError> {
     .set()?;
     std::thread::Builder::new()
         .stack_size(PROCESSING_STACK)
-        .spawn(processing_task)
+        .spawn(move || processing_task(encoder))
         .expect("cannot spawn the processing task");
     ThreadSpawnConfiguration::default().set()?;
     while PROCESSING_TASK.load(SeqCst).is_null() {
@@ -995,6 +964,7 @@ fn run() -> Result<(), EspError> {
 }
 
 /// Once a second: frame rate, processing results, pipeline health and latency.
+#[inline(never)]
 fn report_loop() -> ! {
     let mut reports = 0u32;
     let (mut total_incomplete, mut total_skipped, mut total_early, mut total_torn) = (0, 0, 0, 0);
@@ -1018,24 +988,25 @@ fn report_loop() -> ! {
         let busy_us = BUSY_US.swap(0, SeqCst);
         let busy = busy_us as f32 / elapsed_us * 100.0;
         let busy_per_section = busy_us / BUSY_N.swap(0, SeqCst).max(1);
-        let edge_rows = EDGE_ROWS.load(SeqCst);
-        let edge_mean = EDGE_SUM.load(SeqCst) as f32 / (edge_rows as f32 * PROCESS_WIDTH as f32).max(1.0);
+        let encode_us = ENCODE_US.swap(0, SeqCst) / processed.max(1);
+        let stretch = STRETCH.load(SeqCst);
         (total_incomplete, total_skipped, total_early, total_torn) = (
             total_incomplete + incomplete,
             total_skipped + skipped,
             total_early + early,
             total_torn + torn,
         );
+        let (gray_lo, gray_hi) = (stretch & 0xffff, stretch >> 16);
+        let (wake_max, latency_max) = (WAKE_MAX.swap(0, SeqCst), LATENCY_MAX.swap(0, SeqCst));
+        let frame_latency_max = FRAME_LATENCY_MAX.swap(0, SeqCst);
+        let (csi_errors, csi_flags) = (CSI_ERRORS.load(SeqCst), CSI_ERROR_FLAGS.load(SeqCst));
         log::info!(
-            "{fps:6.1} fps | processed {processed}, dropped {incomplete} ({total_incomplete})) | \
+            "{fps:6.1} fps | processed {processed}, dropped {incomplete} ({total_incomplete}) | \
              sections skipped {skipped} ({total_skipped}), early {early} ({total_early}), torn {torn} ({total_torn}) | \
-             latency us: wake max {}, section avg {latency_avg} max {}, frame avg {frame_latency_avg} max {} | \
-             load {busy:.1}% ({busy_per_section} us/section) | edges {edge_rows} rows, mean {edge_mean:.2} | CSI errors {} (0x{:x})",
-            WAKE_MAX.swap(0, SeqCst),
-            LATENCY_MAX.swap(0, SeqCst),
-            FRAME_LATENCY_MAX.swap(0, SeqCst),
-            CSI_ERRORS.load(SeqCst),
-            CSI_ERROR_FLAGS.load(SeqCst)
+             latency us: wake max {wake_max}, section avg {latency_avg} max {latency_max}, \
+             frame avg {frame_latency_avg} max {frame_latency_max} | \
+             load {busy:.1}% ({busy_per_section} us/section) | ring {encode_us} us/frame, gray {gray_lo}..{gray_hi} | \
+             CSI errors {csi_errors} (0x{csi_flags:x})"
         );
         window_start = now;
         window_frames = frames;
@@ -1044,166 +1015,31 @@ fn report_loop() -> ! {
         if reports % PREVIEW_EVERY_REPORTS == 0 {
             PREVIEW_WANTED.store(true, SeqCst);
         }
-        if let Some((raw, edges)) = PREVIEW.lock().unwrap().deref_mut().take() {
-            print_preview("image", &raw, 1);
-            print_preview("edges", &edges, 2);
+        // Printed in place: moving the three sample arrays out would put 4.6 KB on this stack.
+        // The processing task only uses try_lock, so holding the lock here never delays it.
+        let mut preview = PREVIEW.lock().unwrap();
+        if let Some((raw, gray, gradient)) = preview.as_ref() {
+            print_preview("image", raw, 255);
+            print_preview("ring gray", gray, 15);
+            print_preview("ring gradient", gradient, 40);
+            *preview = None;
         }
+        drop(preview);
     }
 }
 
-/// Low-resolution ASCII rendering of the frame, for checking focus/exposure over a serial console.
-fn print_preview(label: &str, samples: &[u8; PREVIEW_COLS * PREVIEW_ROWS], gain: usize) {
-    const RAMP: &[u8] = b" .:-=+*#%@";
+/// Low-resolution ASCII rendering, for checking the image over a serial console: values 0..full
+/// on a ramp; `OUTSIDE` (not in the ring) blank.
+fn print_preview(label: &str, samples: &PreviewSamples, full: usize) {
+    const RAMP: &[u8] = b".,:;-=+*#%@";
     let mut out = String::with_capacity((PREVIEW_COLS + 1) * PREVIEW_ROWS + 1);
     out.push('\n');
     for row in samples.chunks(PREVIEW_COLS) {
-        out.extend(
-            row.iter()
-                .map(|&p| RAMP[(p as usize * gain).min(255) * (RAMP.len() - 1) / 255] as char),
-        );
+        out.extend(row.iter().map(|&p| match p {
+            OUTSIDE => ' ',
+            p => RAMP[(p as usize).min(full) * (RAMP.len() - 1) / full] as char,
+        }));
         out.push('\n');
     }
     log::info!("{label}:{out}");
-}
-
-/// Streaming 3x3 Sobel edge magnitude over the sections of a frame.
-///
-/// Rows are read directly from the frame buffer (no copy): when section k is processed, rows
-/// base-1 ..= base+R-2 (base = k * R) get their edges, which needs the input rows base-2 ..=
-/// base+R-1. The kernel takes 3 contiguous rows, so the two windows that start in the section above
-/// use `window`: its last two rows, copied at the end of that section (the next frame starts
-/// overwriting a section before the following one), followed by the first two rows of this one.
-pub struct SobelRows<const W: usize> {
-    window: CacheAligned<[[u8; W]; 4]>,
-    /// Section whose last two rows are in `window[0..2]`.
-    carry_from: Option<usize>,
-    out: CacheAligned<[u8; W]>,
-    scratch: PieScratch<W>,
-}
-
-impl<const W: usize> SobelRows<W> {
-    pub const fn new() -> Self {
-        Self {
-            window: CacheAligned([[0; W]; 4]),
-            carry_from: None,
-            out: CacheAligned([0; W]),
-            scratch: CacheAligned([[0; W]; 3]),
-        }
-    }
-
-    pub fn forget_carry(&mut self) {
-        self.carry_from = None;
-    }
-
-    pub fn has_carry_from(&self, k: usize) -> bool {
-        self.carry_from == Some(k)
-    }
-
-    pub fn set_carry(&mut self, k: usize, second_last: &[u8; W], last: &[u8; W]) {
-        self.window[0] = *second_last;
-        self.window[1] = *last;
-        self.carry_from = Some(k);
-    }
-
-    /// Process section `k` (`rows` are image rows k*R .. (k+1)*R; `last`: it is the bottom of the
-    /// image). Calls `emit(y, magnitudes)` for each finished row, in order. The image border (top
-    /// and bottom rows, first and last column) is 0.
-    pub fn section<const R: usize>(
-        &mut self,
-        k: usize,
-        rows: &[[u8; W]; R],
-        last: bool,
-        mut emit: impl FnMut(usize, &[u8; W]),
-    ) {
-        let base = k * R;
-        if k == 0 {
-            self.out.fill(0);
-            emit(0, &self.out);
-        } else if self.has_carry_from(k - 1) {
-            self.window[2] = rows[0];
-            self.window[3] = rows[1];
-            for j in 0..2 {
-                edge_row(self.window[j..j + 3].try_into().unwrap(), &mut self.out, &mut self.scratch);
-                emit(base + j - 1, &self.out);
-            }
-        }
-        // Output row base + j - 1 from input rows j-2, j-1, j.
-        for j in 2..R {
-            edge_row(rows[j - 2..=j].try_into().unwrap(), &mut self.out, &mut self.scratch);
-            emit(base + j - 1, &self.out);
-        }
-        if last {
-            self.out.fill(0);
-            emit(base + R - 1, &self.out);
-        }
-        self.set_carry(k, &rows[R - 2], &rows[R - 1]);
-    }
-}
-
-/// Scratch of `sobel_row_pie`: it needs 2 * (W + 16) lanes, which 3 * W holds for W >= 32
-/// (array lengths cannot be computed from a generic parameter).
-type PieScratch<const W: usize> = CacheAligned<[[i16; W]; 3]>;
-
-extern "C" {
-    /// `components/sobel_pie/sobel_pie.S`: same result as `sobel_row`, with the PIE SIMD
-    /// instructions. `rows` (3 contiguous rows), `out` and `scratch` must be 16-byte aligned,
-    /// `w` a multiple of 16.
-    fn sobel_row_pie(rows: *const u8, out: *mut u8, scratch: *mut i16, w: u32);
-}
-
-/// Use the PIE kernel; cleared at startup if it does not match `sobel_row` (see `check_pie_kernel`).
-static USE_PIE: AtomicBool = AtomicBool::new(true);
-
-fn sobel_row_simd<const W: usize>(
-    src: &[[u8; W]; 3],
-    out: &mut CacheAligned<[u8; W]>,
-    scratch: &mut PieScratch<W>,
-) {
-    const { assert!(W >= 32 && W % 16 == 0) };
-    debug_assert_eq!(src.as_ptr() as usize % 16, 0);
-    unsafe { sobel_row_pie(src.as_ptr().cast(), out.as_mut_ptr(), scratch.as_mut_ptr().cast(), W as u32) };
-}
-
-/// One row of edge magnitudes, with the PIE kernel if it passed its startup check.
-#[inline]
-fn edge_row<const W: usize>(
-    src: &[[u8; W]; 3],
-    out: &mut CacheAligned<[u8; W]>,
-    scratch: &mut PieScratch<W>,
-) {
-    if USE_PIE.load(Relaxed) {
-        sobel_row_simd(src, out, scratch);
-    } else {
-        sobel_row(src, out);
-    }
-}
-
-/// One row of 3x3 Sobel edge magnitude, (|Gx| + |Gy|) / 4 saturated to 255, for the middle one
-/// of 3 contiguous rows. Separable form, vertical pass first: at column x, with
-///   s(x) = above + 2 at + below   (vertical smoothing),   d(x) = below - above   (derivative),
-///   Gx = s(x+1) - s(x-1),   Gy = d(x-1) + 2 d(x) + d(x+1) = e(x) + e(x+1), e(x) = d(x-1) + d(x).
-/// Each column's s, d and e are computed once and kept in registers; the loop is unrolled by 2 so
-/// that they do not have to be moved between registers. The 3 rows are read through one pointer.
-/// Reference for (and fallback of) the PIE kernel `sobel_row_simd`.
-#[inline(never)]
-fn sobel_row<const W: usize>(src: &[[u8; W]; 3], out: &mut [u8; W]) {
-    const { assert!(W >= 4 && W % 2 == 0) };
-    let p = src.as_flattened();
-    let s = |x: usize| p[x] as i32 + 2 * p[W + x] as i32 + p[2 * W + x] as i32;
-    let d = |x: usize| p[2 * W + x] as i32 - p[x] as i32;
-    let mag = |gx: i32, gy: i32| ((gx.unsigned_abs() + gy.unsigned_abs()) >> 2).min(255) as u8;
-    // State at column x: s0 = s(x-1), s1 = s(x), d1 = d(x), e1 = e(x).
-    let (mut s0, mut s1, mut d1) = (s(0), s(1), d(1));
-    let mut e1 = d(0) + d1;
-    out[0] = 0;
-    for x in (1..W - 1).step_by(2) {
-        let (s2, d2) = (s(x + 1), d(x + 1));
-        let e2 = d1 + d2;
-        out[x] = mag(s2 - s0, e1 + e2);
-        let (s3, d3) = (s(x + 2), d(x + 2));
-        let e3 = d2 + d3;
-        out[x + 1] = mag(s3 - s1, e2 + e3);
-        (s0, s1, d1, e1) = (s2, s3, d3, e3);
-    }
-    out[W - 1] = 0;
 }
