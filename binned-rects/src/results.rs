@@ -2,10 +2,10 @@
 //! the edge detector (`edges.rs`), and the frame's edge segments (up to `MAX_PER_RECT` per
 //! rectangle, best first, at most `MAX_FRAME_EDGES` in all).
 //!
-//! The camera core runs the detector on each rectangle as soon as it is complete (while the rest
-//! of the frame is still arriving), and publishes the frame's result when its last rectangle is
-//! done. Delivery is "latest wins", through a triple buffer (`Publisher` on the camera core,
-//! `Receiver` on core 0): no copies (a result is ~4 KB) and no lock; core 0 reads the newest
+//! Core 0's edge task (`edge_task.rs`) runs the detector on each rectangle as soon as the camera
+//! core has completed it, and publishes the frame's result when its last rectangle is done.
+//! Delivery is "latest wins", through a triple buffer (`Publisher` in the edge task, `Receiver`
+//! in the robot task): no copies (a result is ~4 KB) and no lock; the robot reads the newest
 //! result in place and sees from `seq` how many it missed.
 
 // Fields not read on the board yet are the interface for the robot logic.
@@ -196,7 +196,7 @@ impl Receiver {
     }
 }
 
-/// The camera core's edge detection: the detector, its parameters, this frame's tables and edgel
+/// Edge detection (core 0): the detector, its parameters, this frame's tables and edgel
 /// budget.
 pub struct FrameEdges {
     pub detector: EdgeDetector,

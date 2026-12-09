@@ -721,6 +721,11 @@ impl RectEncoder {
         &self.done
     }
 
+    /// The output buffer (0 or 1) of the frame being encoded.
+    pub fn buffer(&self) -> usize {
+        self.cur
+    }
+
     /// Output of rectangle `i` in the frame being encoded (rows complete so far; all once done).
     pub fn output(&self, i: usize) -> &[u16] {
         &self.out[i][self.cur]

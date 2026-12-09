@@ -24,7 +24,8 @@
 //! slot, so slice n must be processed within SLOTS - 1 slice periods. Skipped (overwritten before
 //! its turn) and torn (overwritten while processed) slices drop their frame.
 //!
-//! Only the camera task uses the PIE on core 1 (esp-rtos does not save the q registers).
+//! Only the camera task uses the PIE on core 1, and only the edge task (`edge_task.rs`) on core 0
+//! (esp-rtos does not save the q registers).
 
 #![no_std]
 #![no_main]
@@ -35,6 +36,7 @@ mod camera;
 mod console;
 mod fmath;
 mod dump;
+mod edge_task;
 mod edges;
 mod rects;
 mod results;
@@ -410,7 +412,6 @@ static POLICY_SKIPS: AtomicU32 = AtomicU32::new(0); // frames skipped whole at t
 static START_LAG_MAX: AtomicU32 = AtomicU32::new(0); // lag at the first slice of a frame
 static SAVED: AtomicU32 = AtomicU32::new(0); // frames saved into slots
 static COPY_US: AtomicU32 = AtomicU32::new(0); // time copying to the slots and writing them back
-static EDGE_US: AtomicU32 = AtomicU32::new(0); // edge placeholder time of the processed frames
 static COPY_LATE: AtomicU32 = AtomicU32::new(0); // raw slice copies finished after their source was reused
 static MODE: AtomicU8 = AtomicU8::new(0); // 0 processing, else 1 + capture kind (| 0x10: recorder)
 static REPLANS: AtomicU32 = AtomicU32::new(0);
@@ -740,15 +741,8 @@ struct FrameState {
     copy_us: u32,
     copier: Copier,
 
-    /// The results (the one being built: `results.back()`), and the time spent on this one.
-    results: results::Publisher,
-    edge_us: u32,
-    edges: FrameEdges,
-    /// Rectangles complete but without edge detection yet: done when the camera core is idle
-    /// (`edge_work`), the rest at the frame's end. Run as each rectangle completes, the
-    /// detection piled onto the heavy top slices and tore frames.
-    edge_queue: alloc::vec::Vec<u8>,
-    edge_next: usize,
+    /// This frame's description for the edge detection on core 0 (`edge_task.rs`).
+    jobs: edge_task::JobWriter,
 
     want_preview: bool,
     preview: Preview,
@@ -806,11 +800,18 @@ impl FrameState {
             h.proc_bytes = if kind & KIND_PROCESSED != 0 { 2 * self.encoder.pixels() as u32 } else { 0 };
         }
         self.encode_us = 0;
-        self.edge_us = 0;
-        self.results.back().clear(self.encoder.rects().len());
-        self.edge_queue.clear();
-        self.edge_next = 0;
-        self.edges.start(&self.encoder.params());
+        if self.encode {
+            let encoder = &self.encoder;
+            self.jobs.start(
+                encoder.buffer(),
+                encoder.rects(),
+                |i| {
+                    let out = encoder.output(i);
+                    (out.as_ptr(), out.len())
+                },
+                encoder.params(),
+            );
+        }
         self.consumed.fill(false);
         self.want_preview = PREVIEW_STATE.load(SeqCst) == PREVIEW_WANTED;
         if self.want_preview {
@@ -845,11 +846,13 @@ impl FrameState {
             self.encode_us += now_us().wrapping_sub(t);
 
             let save = self.slot.filter(|_| self.header.kind & KIND_PROCESSED != 0);
+            let mut completed = false;
             for i in 0..self.consumed.len() {
                 if !self.consumed[i] && self.encoder.is_done(i) {
                     self.consumed[i] = true;
                     self.encoder.sample(i, HISTOGRAM_STEP);
-                    self.edge_queue.push(i as u8);
+                    self.jobs.rect_done(i);
+                    completed = true;
                     if self.want_preview {
                         self.rect_preview(i);
                     }
@@ -867,6 +870,9 @@ impl FrameState {
                     }
                 }
             }
+            if completed {
+                self.jobs.notify();
+            }
         }
 
         if self.want_preview {
@@ -878,19 +884,6 @@ impl FrameState {
                 }
             }
         }
-    }
-
-    /// Edge detection of the next queued rectangle, if any (false if none).
-    fn edge_work(&mut self) -> bool {
-        let Some(&i) = self.edge_queue.get(self.edge_next) else {
-            return false;
-        };
-        self.edge_next += 1;
-        let i = i as usize;
-        let t = now_us();
-        self.edges.rect(i, &self.encoder.rects()[i], self.encoder.output(i), self.results.back());
-        self.edge_us += now_us().wrapping_sub(t);
-        true
     }
 
     /// Samples of rectangle `i` (just completed) at the preview points: gray level (0..15) and
@@ -913,38 +906,32 @@ impl FrameState {
     /// The last slice is in (at `ready_at`).
     fn finish(&mut self, ready_at: u32) {
         self.in_progress = false;
+        let mut meta = None;
         if self.encode {
-            let t = now_us();
-            while self.edge_work() {}
-            BUSY_US.fetch_add(now_us().wrapping_sub(t), SeqCst);
             if !self.encoder.finish_frame() {
                 return; // cannot happen when all slices were processed
             }
             PROCESSED.fetch_add(1, SeqCst);
             ENCODE_US.fetch_add(self.encode_us, SeqCst);
-            EDGE_US.fetch_add(self.edge_us, SeqCst);
             let s = &self.encoder.stretch;
             STRETCH.store(s.lo as u32 | (s.hi as u32) << 16, SeqCst);
-            // Publish the result (latest wins).
-            let r = self.results.back();
-            (r.frame, r.t_last_slice_us) = (self.frame_no, ready_at);
-            (r.encode_us, r.edge_us, r.copy_us) = (self.encode_us, self.edge_us, self.copy_us);
-            (r.gray_lo, r.gray_hi) = (s.lo as u16, s.hi as u16);
-            r.t_ready_us = now_us();
-            self.results.publish();
+            meta = Some(edge_task::FrameMeta {
+                frame: self.frame_no,
+                t_last_slice_us: ready_at,
+                encode_us: self.encode_us,
+                copy_us: 0,
+                gray_lo: s.lo as u16,
+                gray_hi: s.hi as u16,
+                slot: None,
+            });
         }
         if let Some(slot) = self.slot.take() {
             let t = now_us();
             self.header.t_last_us = ready_at;
-            if self.encode && self.header.kind & KIND_PROCESSED != 0 {
-                // The frame's segments, for the host to check (CPU copy: ~3 KB at most).
-                let edges = self.results.last().edges();
-                let bytes = core::mem::size_of_val(edges);
-                unsafe { ptr::copy_nonoverlapping(edges.as_ptr().cast::<u8>(), slots::ptr(slot).add(slots::edges_offset()), bytes) };
-                slots::write_back(slot, slots::edges_offset(), bytes);
-                self.header.edges_bytes = bytes as u32;
-            } else {
-                self.header.edges_bytes = 0;
+            // The segments come later from core 0 (`edge_task`), which then sets `edges_bytes`.
+            self.header.edges_bytes = 0;
+            if let Some(m) = meta.as_mut().filter(|_| self.header.kind & KIND_PROCESSED != 0) {
+                m.slot = Some(slot);
             }
             let follows = self.capture.last_frame == Some(self.frame_no.wrapping_sub(1));
             self.header.flags = if follows { slots::FLAG_FOLLOWS } else { 0 };
@@ -962,6 +949,10 @@ impl FrameState {
             COPY_US.fetch_add(self.copy_us, SeqCst);
             self.capture.frame_saved(self.frame_no, self.copier.submitted);
             self.capture.poll(self.copier.completed);
+        }
+        if let Some(mut m) = meta {
+            m.copy_us = self.copy_us;
+            self.jobs.finish(m);
         }
         if self.want_preview && PREVIEW_STATE.load(SeqCst) == PREVIEW_WANTED {
             // WANTED: this core owns PREVIEW until it publishes READY.
@@ -1533,6 +1524,10 @@ async fn camera_main(hw: CameraHw, spawner: Spawner) -> Result<(), String> {
     log::info!("edge detector: PIE kernels match the scalar reference ({cases} cases)");
     let mut frame_edges = FrameEdges::new(&rect_list, edges::EdgeParams::default(), EDGE_BUDGET);
     benchmark_edges(&encoder, &mut frame_edges);
+    if rect_list.len() > edge_task::JOB_RECTS {
+        log::warn!("edge detection runs on the first {} of {} rectangles only", edge_task::JOB_RECTS, rect_list.len());
+    }
+    edge_task::set_detector(alloc::boxed::Box::new(frame_edges));
     let bin2_px: usize = rect_list.iter().filter(|r| r.bin == 2).map(Rect::pixels).sum();
     log::info!(
         "{ROBOT:?}: {} rectangles ({} at bin 2), {} px ({bin2_px} at bin 2), set generated in {set_up_ms} ms; \
@@ -1625,11 +1620,7 @@ async fn camera_main(hw: CameraHw, spawner: Spawner) -> Result<(), String> {
         header,
         copy_us: 0,
         copier: Copier::new(),
-        results: results::Publisher::new(),
-        edge_us: 0,
-        edges: frame_edges,
-        edge_queue: alloc::vec::Vec::with_capacity(rects::MAX_RECTS),
-        edge_next: 0,
+        jobs: edge_task::JobWriter::new(),
         want_preview: false,
         preview: Preview::new(),
     });
@@ -1670,14 +1661,6 @@ async fn slice_loop(mut frame: alloc::boxed::Box<FrameState>, sensor: &mut Senso
             (last_ready, last_ready_at) = (ready, timer_now());
         }
         if ready == 0 || ahead <= 0 {
-            // Caught up: edge detection of the rectangles completed so far, one at a time.
-            if frame.in_progress && frame.encode {
-                let t = now_us();
-                if frame.edge_work() {
-                    BUSY_US.fetch_add(now_us().wrapping_sub(t), SeqCst);
-                    continue;
-                }
-            }
             let copying = !frame.copier.idle() || !frame.capture.unpublished.is_empty() || frame.capture.event.is_some();
             let left = (last_ready_at + STALL_US).saturating_sub(timer_now());
             if !wait_ready(ready, if copying { left.min(COPY_POLL_US) } else { left.max(1) }).await {
@@ -1875,6 +1858,11 @@ async fn main(spawner: Spawner) {
     static ROBOT_EXECUTOR: StaticCell<InterruptExecutor<2>> = StaticCell::new();
     let robot = ROBOT_EXECUTOR.init(InterruptExecutor::new(p.FROM_CPU_INTR2)).start(esp_hal::interrupt::Priority::Priority2);
     robot.spawn(robot_task().expect("robot task"));
+    // Edge detection: below the robot logic, above the report and the tests (thread mode).
+    enable_pie();
+    static EDGE_EXECUTOR: StaticCell<InterruptExecutor<3>> = StaticCell::new();
+    let edges = EDGE_EXECUTOR.init(InterruptExecutor::new(p.FROM_CPU_INTR3)).start(esp_hal::interrupt::Priority::Priority1);
+    edges.spawn(edge_task::edge_task().expect("edge task"));
     if let Some(at) = CAPTURE_TEST {
         spawner.spawn(capture_test(at).expect("capture test"));
     }
@@ -1917,7 +1905,12 @@ async fn report_loop() -> ! {
         let (policy_skips, start_lag_max) = (POLICY_SKIPS.swap(0, SeqCst), START_LAG_MAX.swap(0, SeqCst));
         let (saved, copy_us) = (SAVED.swap(0, SeqCst), COPY_US.swap(0, SeqCst));
         let copy_late = COPY_LATE.load(SeqCst);
-        let edge_us = EDGE_US.swap(0, SeqCst) / processed.max(1);
+        let published = edge_task::PUBLISHED.swap(0, SeqCst);
+        let edge_us = edge_task::EDGE_US.swap(0, SeqCst) / published.max(1);
+        let edge_load = edge_task::BUSY_US.swap(0, SeqCst) as f32 / elapsed_us * 100.0;
+        let abandoned = edge_task::ABANDONED.swap(0, SeqCst);
+        // Detector phases on core 0 (cycles and instructions per published frame).
+        let phases: [u32; 6] = core::array::from_fn(|k| edges::PROFILE[k].swap(0, SeqCst) / published.max(1));
         let got = RESULTS_GOT.swap(0, SeqCst);
         let (missed, lat_avg) = (RESULTS_MISSED.swap(0, SeqCst), RESULT_LAT_SUM.swap(0, SeqCst) / got.max(1));
         let (lat_max, handoff_max) = (RESULT_LAT_MAX.swap(0, SeqCst), HANDOFF_MAX.swap(0, SeqCst));
@@ -1926,13 +1919,16 @@ async fn report_loop() -> ! {
         log::info!(
             "  results on core 0: {got} (missed {missed}), last slice -> core 0 avg {lat_avg} max {lat_max} us, \
              hand-off max {handoff_max} us | edgels {} segments {} (max {}, dropped {}) per frame, {} truncated \
-             | budget per frame {frame_us:.0} us: encode {encode_us}, edges {edge_us}, idle {:.0}%{}",
+             | budget per frame {frame_us:.0} us: camera core encode {encode_us}, idle {:.0}% | core 0 edges {edge_us} \
+             us per frame, load {edge_load:.0}%, {abandoned} frames abandoned, kcycles / kinstructions: masks {} / {}, \
+             chains {} / {}, segments {} / {}{}",
             EDGELS_SUM.swap(0, SeqCst) / got.max(1),
             SEGMENTS_SUM.swap(0, SeqCst) / got.max(1),
             SEGMENTS_MAX.swap(0, SeqCst),
             SEGMENTS_DROPPED.swap(0, SeqCst),
             TRUNCATED.swap(0, SeqCst),
             100.0 - busy,
+            phases[0] / 1000, phases[3] / 1000, phases[1] / 1000, phases[4] / 1000, phases[2] / 1000, phases[5] / 1000,
             if lag_min != u32::MAX { alloc::format!(" | moves applied after {lag_min}..{lag_max_moves} frames") } else { String::new() }
         );
         let mode = match MODE.load(SeqCst) {

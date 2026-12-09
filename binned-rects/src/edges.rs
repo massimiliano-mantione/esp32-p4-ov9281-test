@@ -720,6 +720,7 @@ impl EdgeDetector {
                         visit!(*pp.add(i));
                         visit!(*pp.add(i + 4));
                     }
+                    let _ = last;
                     let (x, y) = (i as u16, j as u16);
                     if joined == NONE {
                         if n_chains >= MAX_CHAINS {

@@ -34,11 +34,17 @@ user's call (ota-test protocol integration, real edge detection, companding retu
   after a torn one.
 - Core 0 `capture_test` task (`CAPTURE_TEST`): raw, processed, both (reference check of the saved
   rects against the saved raw frame), recorder + freeze, pool limit; `STRESS_TEST`.
-- `results.rs` (step 6): `FrameResult`/`RectResult`, `RESULTS` Signal (latest wins, `seq` shows
-  misses), edge placeholder `edge_stats` (scalar reference, 28 cycles/px: too slow for frames)
-  and `edge_stats_pie` (`edge_count_rows` in asm/ring_pie.S, 3.5 cycles/px; checked against the
-  scalar one at start-up by `check_edge_kernel`). Run per rectangle as it completes, published in
-  `FrameState::finish`. `Command::MoveX` moves rectangles (applied in `FrameState::start`).
+- `results.rs`: `FrameResult`/`RectResult` (per-rect counts + up to 160 segments), lock-free
+  triple buffer (`Publisher` in the edge task, `Receiver` in the robot task; latest wins, `seq`
+  shows misses), `FrameEdges` (detector + params + tables + edgel budget), `check_edges` (PIE vs
+  scalar masks at start-up). `Command::MoveX` moves rectangles (applied in `FrameState::start`).
+- Edge detection (step 8, `edges.rs`, kernels in `asm/edges_pie.S`) runs on core 0: `edge_task.rs`
+  (`InterruptExecutor<3>` on FROM_CPU_INTR3, priority 1; PIE enabled on core 0). The camera core
+  describes each frame in a `Job` per encoder output buffer (`JobWriter`: start / rect_done +
+  notify / finish), with a generation per job; core 0 abandons a frame whose job changes under it.
+  Core 0 also writes the segments into saved slots (sets `edges_bytes` after the camera core's
+  header). The detector is built and benchmarked on the camera core at set-up, then handed over
+  (`set_detector`). `tools/slots.py edges` checks board vs host (`tools/edges-host`, same edges.rs).
 - Core 0 `robot_task` runs on an `InterruptExecutor<2>` (FROM_CPU_INTR2, priority 2): in the
   thread executor the report printing and the capture test made it miss results. It drives the
   line-follower `HEAD_SWEEP` via `MoveX` (applied on the next frame).
@@ -70,6 +76,11 @@ user's call (ota-test protocol integration, real edge detection, companding retu
 - `asm/pie_spike.S`: q-register load/store helpers; build.rs assembles every listed asm/*.S.
 
 ## New traps
+- Edge detection cost (step 8): ~1.85 ms per frame fixed (PIE masks ~1 ms + per-rect overhead),
+  plus ~2 us per edgel (scalar chaining: ~400 instructions per edgel at IPC ~0.5; floats vs
+  integers and opt-level 3 vs "s" made no difference). Too much for the camera core at 137 fps.
+- On core 0 the priority-2 interrupt executor did not preempt the priority-1 one (hand-off 3.7 ms
+  until the edge task yielded): long tasks there must yield.
 - PIE scalar operands are x8..x15 only (a0-a5, s0, s1): `esp.movx.w.sar t0` does not assemble.
 - Scalar loops over encoder outputs cost ~28 cycles/px even cache-hot: per-pixel work on a whole
   frame must be PIE.
