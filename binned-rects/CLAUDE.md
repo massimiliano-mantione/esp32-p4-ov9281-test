@@ -1,11 +1,11 @@
 # binned-rects: OV9281 binned, racing the beam, rectangle outputs, PSRAM slots, Embassy (P4 rev v1.3)
 
 Merge of `../plain-esp32-hal` (2x2 sensor binning) and `../no-hardware-binning` (DMA slice ring),
-being built step by step (plan and results in README.md: read it first). Steps 1-5 are done
-(spikes, binned slice pipeline in Embassy, rectangle encoder, PSRAM slot pool and capture modes);
-next: step 6, results channel and edge-detection placeholder.
+being built step by step (plan and results in README.md: read it first). Steps 1-6 are done
+(spikes, binned slice pipeline in Embassy, rectangle encoder, PSRAM slot pool and capture modes,
+results channel + edge placeholder); next: step 7, USB dump of slots to the host.
 
-## Program structure (steps 4-5)
+## Program structure (steps 4-6)
 - Core 0 `#[esp_rtos::main]`: clocks (MPLL 400), heaps, `esp_rtos::start`, starts core 1
   (`start_second_core`: PIE on, Embassy executor, `camera_task`), waits for `STREAMING`, then
   `report_loop` (1 s Ticker, preview every 10 s via `PREVIEW_STATE`). No watchdog loop here.
@@ -31,6 +31,14 @@ next: step 6, results channel and edge-detection placeholder.
   after a torn one.
 - Core 0 `capture_test` task (`CAPTURE_TEST`): raw, processed, both (reference check of the saved
   rects against the saved raw frame), recorder + freeze, pool limit; `STRESS_TEST`.
+- `results.rs` (step 6): `FrameResult`/`RectResult`, `RESULTS` Signal (latest wins, `seq` shows
+  misses), edge placeholder `edge_stats` (scalar reference, 28 cycles/px: too slow for frames)
+  and `edge_stats_pie` (`edge_count_rows` in asm/ring_pie.S, 3.5 cycles/px; checked against the
+  scalar one at start-up by `check_edge_kernel`). Run per rectangle as it completes, published in
+  `FrameState::finish`. `Command::MoveX` moves rectangles (applied in `FrameState::start`).
+- Core 0 `robot_task` runs on an `InterruptExecutor<2>` (FROM_CPU_INTR2, priority 2): in the
+  thread executor the report printing and the capture test made it miss results. It drives the
+  line-follower `HEAD_SWEEP` via `MoveX` (applied on the next frame).
 - `ring.rs`: only the lens/robot model now (`RingGeometry`, `Occluder`, `scan_row`).
 - `sensor.rs`: `set_mode_binned(w, h, x_shift, y_shift)` on the 648x408 binned image (offsets in
   binned px); the vertical crop also shrinks the array window (needed to raise the frame rate).
@@ -50,6 +58,9 @@ next: step 6, results channel and edge-detection placeholder.
 - `asm/pie_spike.S`: q-register load/store helpers; build.rs assembles every listed asm/*.S.
 
 ## New traps
+- PIE scalar operands are x8..x15 only (a0-a5, s0, s1): `esp.movx.w.sar t0` does not assemble.
+- Scalar loops over encoder outputs cost ~28 cycles/px even cache-hot: per-pixel work on a whole
+  frame must be PIE.
 - Core 0 streaming PSRAM through the cache (~120 MB/s) stalls the camera core (frames torn);
   throttle core-0 slot reads (64 KB bursts + 10 ms pause) or use DMA. Internal-RAM traffic and
   cache invalidations are harmless.

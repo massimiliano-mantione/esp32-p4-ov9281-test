@@ -233,6 +233,9 @@ pub enum Command {
     Recorder { kind: u8, frames: u32 },
     /// Publish the recorder's frames (oldest first) and return to processing.
     Freeze,
+    /// Move rectangles `first..=last` to column `x` (same rows), from the next frame on (rejected
+    /// if out of the window).
+    MoveX { first: u8, last: u8, x: u16 },
 }
 
 /// Sent by the camera core when a capture or a recorder ends.

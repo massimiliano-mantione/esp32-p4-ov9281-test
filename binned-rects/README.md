@@ -346,3 +346,55 @@ Result: PASSED.
 - The one torn frame left in the test came from an unthrottled read: the sparse preview of a
   saved slot.
 - A USB dump (step 7) needs far less than 5 MB/s.
+
+## 6. Results channel and edge-detection placeholder (`src/results.rs`)
+
+**Interface:** every processed frame produces a `FrameResult`:
+- sequence number, frame number;
+- times: last slice in memory, result published, and the camera core's encode, edge and copy times;
+- gray stretch range;
+- per rectangle (first 64): position, edge count and edge centroid.
+
+It is published through an embassy-sync `Signal`, `RESULTS`: the latest result wins, and core 0
+detects missed results from gaps in `seq`. Core 0 sends commands back through `COMMANDS`; the new
+one is `Command::MoveX { first, last, x }` (move rectangles to column x from the next frame).
+
+**Placeholder "edge detection":** per rectangle, the pixels with |q(dx)| + |q(dy)| ≥ 8 (companded
+units), their count and centroid. It runs on the camera core as soon as a rectangle is complete.
+- **Scalar** (`edge_stats`, kept as the reference): 27.7 cycles/px, 5.0 ms per minisumo frame,
+  as much as the encoder. Every minisumo frame was then torn.
+- **PIE** (`edge_count_rows` in `asm/ring_pie.S`, wrapped by `edge_stats_pie`): 8 pixels per
+  vector, 14 instructions. Per-lane counts plus two running sums give the exact centroid sums in
+  Rust (calls are split by rows so the 16-bit lanes cannot overflow). It matches the scalar
+  reference in all 56 start-up cases (random outputs, 7 shapes, 8 thresholds including 0 and 63).
+  Cost: **3.3–3.8 cycles/px**: 0.69 ms per minisumo frame (64,704 px), 0.09 ms per line-follower
+  frame (9,216 px).
+
+**Core 0:** `robot_task` consumes the results (statistics now, robot logic later). It runs on its
+own interrupt executor (`InterruptExecutor<2>`, `FROM_CPU_INTR2`, priority 2). In the thread-mode
+executor it shared core 0 with the report printing and the capture test, and it missed 5–6
+results per second (up to 61 during the capture test), with hand-off delays up to 7 ms.
+
+**Measured** (30 s runs, capture test included and PASSED):
+
+| | Minisumo, 59 rects, 137 fps | Line follower, 6 rects bin 2, 392 fps |
+|---|---|---|
+| frame period | 7.29 ms | 2.55 ms |
+| encode / edges per frame | 5.02 ms / 0.73 ms | 0.76 ms / 0.09 ms |
+| camera-core load | 86% | 40% |
+| results missed on core 0 | 0 | 0 |
+| last slice in memory → result on core 0 | avg 2.92 ms, max 3.0–4.3 ms | avg 94 µs, max 98–149 µs |
+| result published → core 0 (hand-off) | 14 µs (max 80 µs under the capture test) | 14 µs |
+| core-0 move → applied | — | always the next frame |
+| dropped / torn frames | 0 (4 during the capture test) | 0 |
+
+- **Minisumo latency:** the 2.9 ms is a processing backlog, not the channel. The top slices
+  (image top = far floor) are the heaviest, so processing runs up to 12 slices behind the DMA and
+  catches up only after the frame ends.
+- **Line follower:** the core-0 head sweep (`HEAD_SWEEP`, now driven by `MoveX` after each result
+  instead of inside the camera core) moves all 6 bands by 16 px every frame. The camera core
+  re-plans 392 times per second (32 µs max), and every move lands on the next frame: the shortest
+  possible loop.
+- **Budget:** the minisumo at 137 fps keeps 13–15% of core 1 idle, with 0.12–0.30 ms of slot
+  copies per saved frame on top. A real edge detector must stay close to the placeholder's cost,
+  or the frame rate must come down (157 fps was already 86% load without edges).

@@ -251,3 +251,65 @@ ring_encode_span:
     addi    sp, sp, 16
     ret
     .size ring_encode_span, . - ring_encode_span
+
+// ---------------------------------------------------------------------------------------------
+// void edge_count_rows(const uint16_t *out, uint32_t n8, uint32_t rows, const int16_t *params,
+//                      int16_t *acc);
+// Edge placeholder over `rows` rows of n8 x 8 encoded pixels (16-byte aligned, contiguous).
+// params (int16): 1, 0xFCFC, 0x00FF, 4 T - 2  (T = threshold on |q(dx)| + |q(dy)|).
+// A pixel is a hit when min(L, L ^ 0xFF) + |H| > 4 T - 2, with L = low byte & 0xFC (unsigned),
+// H = (p & 0xFCFC) >> 8 (signed): exact for |q(dx)| + |q(dy)| >= T (a negative q(dx) reads
+// 4 |q| - 1). Per lane l (pixels 8 it + l), out to acc (int16, 3 x 8 lanes, overwritten):
+//   C = hits,  S = sum over rows of sum over iterations of (hits so far in the row),
+//   Y = sum over rows of (hits so far in the call)
+// so that sum(it) = n8 C - S and sum(row) = rows C - Y over the hits of the lane. The caller
+// keeps rows * n8 (n8 + 1) / 2 and n8 * rows (rows + 1) / 2 below 32768.
+    .global edge_count_rows
+    .type edge_count_rows, @function
+    .balign 4
+edge_count_rows:
+    li      a5, 8
+    esp.movx.w.sar a5
+    esp.zero.q      q0
+    esp.vst.128.ip  q0, a4, 16      // C total
+    esp.vst.128.ip  q0, a4, 16      // S total
+    esp.vst.128.ip  q0, a4, -32     // Y
+    addi    a3, a3, 2
+    esp.vldbc.16.ip q3, a3, 2       // 0xFCFC
+    esp.vldbc.16.ip q4, a3, 2       // 0x00FF
+    esp.vldbc.16.ip q5, a3, -6      // 4 T - 2; a3 -> the 1
+    beqz    a2, 9f
+1:  // row
+    esp.zero.q      q6              // C (this row)
+    esp.zero.q      q7              // S (this row)
+    mv      t1, a1
+2:
+    esp.vld.128.ip  q0, a0, 16
+    esp.andq        q0, q0, q3
+    esp.vldbc.16.ip q2, a3, 0       // 1
+    esp.vmul.s16    q1, q0, q2      // H = 4 q(dy)
+    esp.andq        q0, q0, q4      // L
+    esp.xorq        q2, q0, q4
+    esp.vmin.s16    q0, q0, q2      // 4 |q(dx)| (or 4 |q(dx)| - 1)
+    esp.vabs.16     q1, q1
+    esp.vadd.s16    q0, q0, q1
+    esp.vcmp.lt.s16 q0, q5, q0      // -1 where hit
+    esp.vsub.s16    q6, q6, q0
+    esp.vadd.s16    q7, q7, q6
+    addi    t1, t1, -1
+    bnez    t1, 2b
+    // row end: C total += C, S total += S, Y += C total
+    esp.vld.128.ip  q0, a4, 0
+    esp.vadd.s16    q0, q0, q6
+    esp.vst.128.ip  q0, a4, 16
+    esp.vld.128.ip  q1, a4, 0
+    esp.vadd.s16    q1, q1, q7
+    esp.vst.128.ip  q1, a4, 16
+    esp.vld.128.ip  q1, a4, 0
+    esp.vadd.s16    q1, q1, q0
+    esp.vst.128.ip  q1, a4, -32
+    addi    a2, a2, -1
+    bnez    a2, 1b
+9:
+    ret
+    .size edge_count_rows, . - edge_count_rows

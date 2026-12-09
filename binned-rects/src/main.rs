@@ -35,6 +35,7 @@ mod camera;
 mod console;
 mod fmath;
 mod rects;
+mod results;
 mod ring;
 mod sensor;
 mod slots;
@@ -62,12 +63,13 @@ use esp_hal::{
     time::{Instant, Rate},
     timer::timg::TimerGroup,
 };
-use esp_rtos::embassy::Executor;
+use esp_rtos::embassy::{Executor, InterruptExecutor};
 use static_cell::StaticCell;
 
 #[allow(unused_imports)]
 use fmath::F32Ext;
 use rects::{Rect, RectEncoder};
+use results::{FrameResult, RESULT_RECTS, RESULTS};
 use ring::{Occluder, RingGeometry};
 use sensor::Sensor;
 use slots::{CaptureDone, Command, KIND_PROCESSED, KIND_RAW, SlotHeader};
@@ -219,8 +221,11 @@ const BIN2_BELOW_DEG: Option<f32> = Some(70.0);
 const LF_BANDS: usize = 6;
 const LF_WIDTH: usize = 192;
 const LF_BIN: usize = 2;
-/// Line follower test: move the bands by 8 px every frame, back and forth across the window.
+/// Line follower test: core 0 moves the bands by 8 px after each result (`Command::MoveX`), back
+/// and forth across the window.
 const HEAD_SWEEP: bool = true;
+/// Edge placeholder: pixels with |dx| + |dy| >= this (companded units, 0..62) are edges.
+const EDGE_THRESHOLD: u8 = 8;
 
 /// Lens: equidistant fisheye, 4.28 px per degree at full resolution, 2.14 binned (90 degrees at
 /// r = 193), centred on the binned image.
@@ -389,6 +394,7 @@ static POLICY_SKIPS: AtomicU32 = AtomicU32::new(0); // frames skipped whole at t
 static START_LAG_MAX: AtomicU32 = AtomicU32::new(0); // lag at the first slice of a frame
 static SAVED: AtomicU32 = AtomicU32::new(0); // frames saved into slots
 static COPY_US: AtomicU32 = AtomicU32::new(0); // time copying to the slots and writing them back
+static EDGE_US: AtomicU32 = AtomicU32::new(0); // edge placeholder time of the processed frames
 static COPY_LATE: AtomicU32 = AtomicU32::new(0); // raw slice copies finished after their source was reused
 static MODE: AtomicU8 = AtomicU8::new(0); // 0 processing, else 1 + capture kind (| 0x10: recorder)
 static REPLANS: AtomicU32 = AtomicU32::new(0);
@@ -581,6 +587,7 @@ impl Capture {
                 };
                 MODE.store(1 + kind | if let Command::Recorder { .. } = cmd { 0x10 } else { 0 }, SeqCst);
             }
+            Command::MoveX { .. } => {} // handled by FrameState::start
         }
     }
 
@@ -717,6 +724,10 @@ struct FrameState {
     copy_us: u32,
     copier: Copier,
 
+    /// The result being built, and the time spent on it.
+    result: FrameResult,
+    edge_us: u32,
+
     want_preview: bool,
     preview: Preview,
 }
@@ -730,6 +741,15 @@ impl FrameState {
         self.complete = true;
         self.frame_no = frame_no;
         while let Ok(cmd) = COMMANDS.try_receive() {
+            if let Command::MoveX { first, last, x } = cmd {
+                for i in first as usize..=(last as usize).min(self.encoder.rects().len() - 1) {
+                    let y = self.encoder.rects()[i].y;
+                    if let Err(e) = self.encoder.set_position(i, x, y) {
+                        log::warn!("{cmd:?}: {e}");
+                    }
+                }
+                continue;
+            }
             // Recorder slots are published (or freed) at once: their copies must be done.
             self.copier.drain();
             self.poll();
@@ -741,19 +761,6 @@ impl FrameState {
         self.encode = kind != KIND_RAW;
         self.copy_us = 0;
 
-        if ROBOT == Robot::LineFollower && HEAD_SWEEP {
-            // Back and forth over the whole window, 8 px (one block at bin 1) per frame.
-            let r = self.encoder.rects()[0];
-            let step = 8 * r.bin as u32;
-            let (lo, hi) = (8 * r.bin as u32, WIDTH - 8 * r.bin as u32 - (r.x_end() - r.x as usize) as u32);
-            let n = (hi - lo) / step;
-            let k = self.frames % (2 * n);
-            let x = lo + step * if k < n { k } else { 2 * n - k };
-            for i in 0..self.encoder.rects().len() {
-                let y = self.encoder.rects()[i].y;
-                let _ = self.encoder.set_position(i, x as u16, y);
-            }
-        }
         self.frames = self.frames.wrapping_add(1);
         if self.encode {
             let t = now_us();
@@ -777,6 +784,9 @@ impl FrameState {
             h.proc_bytes = if kind & KIND_PROCESSED != 0 { 2 * self.encoder.pixels() as u32 } else { 0 };
         }
         self.encode_us = 0;
+        self.edge_us = 0;
+        self.result.n_rects = self.encoder.rects().len().min(RESULT_RECTS) as u8;
+        self.result.edges = 0;
         self.consumed.fill(false);
         self.want_preview = PREVIEW_STATE.load(SeqCst) == PREVIEW_WANTED;
         if self.want_preview {
@@ -815,6 +825,13 @@ impl FrameState {
                 if !self.consumed[i] && self.encoder.is_done(i) {
                     self.consumed[i] = true;
                     self.encoder.sample(i, HISTOGRAM_STEP);
+                    let t = now_us();
+                    let stats = results::edge_stats_pie(&self.encoder.rects()[i], self.encoder.output(i), EDGE_THRESHOLD);
+                    self.result.edges += stats.edges as u32;
+                    if i < RESULT_RECTS {
+                        self.result.rects[i] = stats;
+                    }
+                    self.edge_us += now_us().wrapping_sub(t);
                     if self.want_preview {
                         self.rect_preview(i);
                     }
@@ -871,8 +888,17 @@ impl FrameState {
             }
             PROCESSED.fetch_add(1, SeqCst);
             ENCODE_US.fetch_add(self.encode_us, SeqCst);
+            EDGE_US.fetch_add(self.edge_us, SeqCst);
             let s = &self.encoder.stretch;
             STRETCH.store(s.lo as u32 | (s.hi as u32) << 16, SeqCst);
+            // Publish the result (latest wins).
+            let r = &mut self.result;
+            r.seq = r.seq.wrapping_add(1);
+            (r.frame, r.t_last_slice_us) = (self.frame_no, ready_at);
+            (r.encode_us, r.edge_us, r.copy_us) = (self.encode_us, self.edge_us, self.copy_us);
+            (r.gray_lo, r.gray_hi) = (s.lo as u16, s.hi as u16);
+            r.t_ready_us = now_us();
+            RESULTS.signal(*r);
         }
         if let Some(slot) = self.slot.take() {
             let t = now_us();
@@ -950,6 +976,35 @@ fn process_slice(n: u32, k: usize, ready_at: u32, frame: &mut FrameState) {
 /// soon as it is reported complete; then a second frame with moved rectangles, checking that the
 /// first frame's outputs stay intact meanwhile.
 #[inline(never)]
+/// The PIE edge placeholder against the scalar one: random outputs, several shapes and thresholds.
+fn check_edge_kernel() -> Result<(), String> {
+    #[repr(C, align(16))]
+    struct Buf([u16; 448 * 64]);
+    let mut buf = alloc::boxed::Box::new(Buf([0; 448 * 64]));
+    let mut seed = 0x1234_5678u32;
+    let mut cases = 0;
+    for (k, &(w, h, bin)) in [(8u16, 1u16, 1u8), (16, 16, 1), (64, 16, 2), (192, 40, 2), (448, 16, 1), (448, 64, 1), (56, 3, 1)].iter().enumerate() {
+        for v in buf.0[..w as usize * h as usize].iter_mut() {
+            seed ^= seed << 13;
+            seed ^= seed >> 17;
+            seed ^= seed << 5;
+            // Mostly small gradients, like real outputs; every 4th case fully random.
+            *v = if k % 4 == 3 { seed as u16 } else { (seed as u16) & 0xC7C7 ^ if seed & 0x1_0000 != 0 { 0xF8F8 } else { 0 } };
+        }
+        let r = Rect::new(16 * bin as u16, 4 * bin as u16, w, h, bin);
+        for t in [0u8, 1, 3, 8, 20, 40, 62, 63] {
+            let out = &buf.0[..w as usize * h as usize];
+            let (a, b) = (results::edge_stats(&r, out, t), results::edge_stats_pie(&r, out, t));
+            if (a.edges, a.cx, a.cy) != (b.edges, b.cx, b.cy) {
+                return Err(alloc::format!("edge kernel: {r:?} threshold {t}: scalar {a:?}, PIE {b:?}"));
+            }
+            cases += 1;
+        }
+    }
+    log::info!("edge placeholder: PIE kernel matches the scalar reference ({cases} cases)");
+    Ok(())
+}
+
 fn check_rect_encoder() -> bool {
     const W: usize = 192;
     const H: usize = 96;
@@ -1295,6 +1350,27 @@ async fn camera_main(hw: CameraHw) -> Result<(), String> {
     let rect_list = rect_set(ROBOT, BIN2_BELOW_DEG, LF_BIN)?;
     let set_up_ms = t.elapsed().as_millis();
     let mut encoder = RectEncoder::new(WIDTH as usize, HEIGHT as usize, &rect_list)?;
+    check_edge_kernel()?;
+    {
+        // Edge placeholder cost over every rectangle's output (second pass cache-hot).
+        let mhz = esp_hal::clock::cpu_clock().as_mhz() as f32;
+        for (name, f) in [("scalar", results::edge_stats as fn(&Rect, &[u16], u8) -> results::RectResult), ("PIE", results::edge_stats_pie)] {
+            let mut us = [0u32; 2];
+            for u in &mut us {
+                let t = now_us();
+                for i in 0..encoder.rects().len() {
+                    core::hint::black_box(f(&encoder.rects()[i], encoder.output(i), EDGE_THRESHOLD));
+                }
+                *u = now_us().wrapping_sub(t);
+            }
+            log::info!(
+                "edge placeholder ({name}): {} / {} us per frame (cold / hot), {:.1} cycles/px",
+                us[0],
+                us[1],
+                us[1] as f32 * mhz / encoder.pixels() as f32
+            );
+        }
+    }
     let bin2_px: usize = rect_list.iter().filter(|r| r.bin == 2).map(Rect::pixels).sum();
     log::info!(
         "{ROBOT:?}: {} rectangles ({} at bin 2), {} px ({bin2_px} at bin 2), set generated in {set_up_ms} ms; \
@@ -1385,6 +1461,8 @@ async fn camera_main(hw: CameraHw) -> Result<(), String> {
         header,
         copy_us: 0,
         copier: Copier::new(),
+        result: FrameResult::new(),
+        edge_us: 0,
         want_preview: false,
         preview: Preview::new(),
     };
@@ -1599,6 +1677,10 @@ async fn main(spawner: Spawner) {
     while !STREAMING.load(SeqCst) {
         Timer::after(EDuration::from_millis(10)).await;
     }
+    // The robot logic preempts the report and test tasks: its own interrupt executor on core 0.
+    static ROBOT_EXECUTOR: StaticCell<InterruptExecutor<2>> = StaticCell::new();
+    let robot = ROBOT_EXECUTOR.init(InterruptExecutor::new(p.FROM_CPU_INTR2)).start(esp_hal::interrupt::Priority::Priority2);
+    robot.spawn(robot_task().expect("robot task"));
     if let Some(at) = CAPTURE_TEST {
         spawner.spawn(capture_test(at).expect("capture test"));
     }
@@ -1638,6 +1720,20 @@ async fn report_loop() -> ! {
         let (policy_skips, start_lag_max) = (POLICY_SKIPS.swap(0, SeqCst), START_LAG_MAX.swap(0, SeqCst));
         let (saved, copy_us) = (SAVED.swap(0, SeqCst), COPY_US.swap(0, SeqCst));
         let copy_late = COPY_LATE.load(SeqCst);
+        let edge_us = EDGE_US.swap(0, SeqCst) / processed.max(1);
+        let got = RESULTS_GOT.swap(0, SeqCst);
+        let (missed, lat_avg) = (RESULTS_MISSED.swap(0, SeqCst), RESULT_LAT_SUM.swap(0, SeqCst) / got.max(1));
+        let (lat_max, handoff_max) = (RESULT_LAT_MAX.swap(0, SeqCst), HANDOFF_MAX.swap(0, SeqCst));
+        let (lag_min, lag_max_moves) = (MOVE_LAG_MIN.swap(u32::MAX, SeqCst), MOVE_LAG_MAX.swap(0, SeqCst));
+        let frame_us = 1e6 / fps.max(1.0);
+        log::info!(
+            "  results on core 0: {got} (missed {missed}), last slice -> core 0 avg {lat_avg} max {lat_max} us, \
+             hand-off max {handoff_max} us, edges {} | budget per frame {frame_us:.0} us: encode {encode_us}, \
+             edges {edge_us}, idle {:.0}%{}",
+            LAST_EDGES.load(SeqCst),
+            100.0 - busy,
+            if lag_min != u32::MAX { alloc::format!(" | moves applied after {lag_min}..{lag_max_moves} frames") } else { String::new() }
+        );
         let mode = match MODE.load(SeqCst) {
             0 => "process",
             2 => "capture raw",
@@ -1700,6 +1796,65 @@ async fn report_loop() -> ! {
             print_preview("rects gray", &p.gray, 15);
             print_preview("rects gradient", &p.gradient, 40);
             PREVIEW_STATE.store(PREVIEW_IDLE, SeqCst);
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Robot logic placeholder (core 0): consumes the results.
+// ---------------------------------------------------------------------------------------------
+
+static RESULTS_GOT: AtomicU32 = AtomicU32::new(0);
+static RESULTS_MISSED: AtomicU32 = AtomicU32::new(0);
+static RESULT_LAT_SUM: AtomicU32 = AtomicU32::new(0); // last slice in memory -> result on core 0, us
+static RESULT_LAT_MAX: AtomicU32 = AtomicU32::new(0);
+static HANDOFF_MAX: AtomicU32 = AtomicU32::new(0); // result published -> on core 0, us
+static LAST_EDGES: AtomicU32 = AtomicU32::new(0);
+static MOVE_LAG_MIN: AtomicU32 = AtomicU32::new(u32::MAX); // frames from the result that asked for a move to the first frame with it
+static MOVE_LAG_MAX: AtomicU32 = AtomicU32::new(0);
+
+#[embassy_executor::task]
+async fn robot_task() {
+    let mut last_seq = 0u32;
+    // Line follower head sweep: the position asked for, and the frame whose result asked.
+    let mut pending: Option<(u16, u32)> = None;
+    let mut sweep_k = 0u32;
+    loop {
+        let r = RESULTS.wait().await;
+        let now = now_us();
+        RESULTS_GOT.fetch_add(1, SeqCst);
+        if last_seq != 0 {
+            RESULTS_MISSED.fetch_add(r.seq.wrapping_sub(last_seq).wrapping_sub(1), SeqCst);
+        }
+        last_seq = r.seq;
+        let latency = now.wrapping_sub(r.t_last_slice_us);
+        RESULT_LAT_SUM.fetch_add(latency, SeqCst);
+        RESULT_LAT_MAX.fetch_max(latency, SeqCst);
+        HANDOFF_MAX.fetch_max(now.wrapping_sub(r.t_ready_us), SeqCst);
+        LAST_EDGES.store(r.edges, SeqCst);
+
+        if ROBOT == Robot::LineFollower && HEAD_SWEEP && r.n_rects > 0 {
+            let x_now = r.rects[0].x;
+            match pending {
+                Some((x, asked_at)) if x == x_now => {
+                    let lag = r.frame.wrapping_sub(asked_at);
+                    MOVE_LAG_MIN.fetch_min(lag, SeqCst);
+                    MOVE_LAG_MAX.fetch_max(lag, SeqCst);
+                    pending = None;
+                }
+                Some(_) => continue, // not applied yet
+                None => {}
+            }
+            // Next position: back and forth across the window, 8 px at bin 1.
+            let w = (LF_WIDTH) as u32;
+            let step = 8 * LF_BIN as u32;
+            let (lo, hi) = (8 * LF_BIN as u32, WIDTH - 8 * LF_BIN as u32 - w);
+            let n = (hi - lo) / step;
+            sweep_k = (sweep_k + 1) % (2 * n);
+            let x = (lo + step * if sweep_k < n { sweep_k } else { 2 * n - sweep_k }) as u16;
+            if COMMANDS.try_send(Command::MoveX { first: 0, last: r.n_rects - 1, x }).is_ok() {
+                pending = Some((x, r.frame));
+            }
         }
     }
 }
