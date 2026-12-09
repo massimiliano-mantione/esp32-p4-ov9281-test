@@ -378,6 +378,11 @@ own interrupt executor (`InterruptExecutor<2>`, `FROM_CPU_INTR2`, priority 2). I
 executor it shared core 0 with the report printing and the capture test, and it missed 5–6
 results per second (up to 61 during the capture test), with hand-off delays up to 7 ms.
 
+*Superseded (edge detection on core 0):* the robot logic is now `robot::Logic::step`, a plain
+function the edge task calls as soon as a frame's last rectangle is detected, in the same loop
+(no triple buffer, no robot executor). The robot can only decide on a whole frame, so there is
+nothing to preempt the detector for, and no hand-off to wait for.
+
 **Measured** (30 s runs, capture test included and PASSED):
 
 | | Minisumo, 59 rects, 137 fps | Line follower, 6 rects bin 2, 392 fps |

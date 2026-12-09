@@ -7,8 +7,8 @@
 //! then, as each rectangle completes, appends it to the job's order (the order the host tool
 //! processes them in: it matters once the edgel budget runs out), and at the frame's end the
 //! frame's metadata. Core 0's `edge_task` follows the oldest job it has not finished, runs the
-//! detector on each rectangle as it becomes ready, and publishes the frame's `FrameResult`
-//! (triple buffer, `results::Publisher`) when the last one is done.
+//! detector on each rectangle as it becomes ready, and when the last one is done runs the robot
+//! logic's step (`robot::Logic::step`) on the frame's `FrameResult`, in the same loop.
 //!
 //! No locks: each job has a generation (0 while the camera core rewrites its description). If a
 //! job's generation changes under core 0 (the camera core reused the buffer: core 0 fell more
@@ -26,7 +26,8 @@ use core::task::Poll;
 use embassy_sync::waitqueue::AtomicWaker;
 
 use crate::rects::Rect;
-use crate::results::{self, FrameEdges, RESULT_RECTS};
+use crate::results::{FrameEdges, FrameResult, RESULT_RECTS};
+use crate::robot;
 use crate::slots;
 
 /// Rectangles per job (edge detection runs on the first `JOB_RECTS` only).
@@ -94,8 +95,8 @@ static WAKER: AtomicWaker = AtomicWaker::new();
 /// The detector, built (and benchmarked) on the camera core at set-up, taken by `edge_task`.
 static DETECTOR: core::sync::atomic::AtomicPtr<FrameEdges> = core::sync::atomic::AtomicPtr::new(core::ptr::null_mut());
 
-/// Statistics for the report (core 0): frames published, abandoned, time spent on the published
-/// ones and in all (us).
+/// Statistics for the report (core 0): frames completed (handed to the robot step), abandoned,
+/// time spent on the completed ones and in all (us).
 pub static PUBLISHED: AtomicU32 = AtomicU32::new(0);
 pub static ABANDONED: AtomicU32 = AtomicU32::new(0);
 pub static EDGE_US: AtomicU32 = AtomicU32::new(0);
@@ -183,13 +184,15 @@ async fn wait_change(seen: u32) {
     .await
 }
 
-/// Core 0: edge detection of the frames the camera core encodes, results to `results::Receiver`.
+/// Core 0: edge detection of the frames the camera core encodes, then the robot step on each.
 #[embassy_executor::task]
 pub async fn edge_task() {
     let fe = DETECTOR.swap(core::ptr::null_mut(), SeqCst);
     assert!(!fe.is_null(), "edge task: no detector");
     let fe = unsafe { &mut *fe };
-    let mut publisher = results::Publisher::new();
+    let mut result = FrameResult::boxed();
+    let mut logic = robot::Logic::new();
+    let mut seq = 0u32;
     // Every generation up to this one is published or abandoned.
     let mut done_gen = 0u32;
     loop {
@@ -209,7 +212,7 @@ pub async fn edge_task() {
         let d = unsafe { &*job.data.get() };
         let n_rects = d.n_rects;
         fe.start(&d.params);
-        publisher.back().clear(n_rects);
+        result.clear(n_rects);
         let (mut next, mut edge_us) = (0u32, 0u32);
         let valid = loop {
             let seen = CHANGES.load(SeqCst);
@@ -224,7 +227,7 @@ pub async fn edge_task() {
                 let (p, n) = d.outs[i];
                 let out = unsafe { core::slice::from_raw_parts(p as *const u16, n) };
                 let t = crate::now_us();
-                fe.rect(i, &d.rects[i], out, publisher.back());
+                fe.rect(i, &d.rects[i], out, &mut result);
                 let dt = crate::now_us().wrapping_sub(t);
                 edge_us += dt;
                 BUSY_US.fetch_add(dt, SeqCst);
@@ -245,16 +248,18 @@ pub async fn edge_task() {
             ABANDONED.fetch_add(1, SeqCst);
             continue;
         }
-        let r = publisher.back();
+        let r = &mut *result;
+        seq = seq.wrapping_add(1);
+        r.seq = seq;
         (r.frame, r.t_last_slice_us) = (m.frame, m.t_last_slice_us);
         (r.encode_us, r.edge_us, r.copy_us) = (m.encode_us, edge_us, m.copy_us);
         (r.gray_lo, r.gray_hi) = (m.gray_lo, m.gray_hi);
         r.t_ready_us = crate::now_us();
-        publisher.publish();
+        logic.step(r);
         if let Some(slot) = m.slot {
             // The frame's segments, for the host to check (CPU writes: ~3 KB at most, only while
             // capturing). The camera core wrote the header (edges_bytes 0) before `finish`.
-            let edges = publisher.last().edges();
+            let edges = result.edges();
             let bytes = core::mem::size_of_val(edges).min(slots::EDGES_BYTES);
             unsafe {
                 core::ptr::copy_nonoverlapping(edges.as_ptr().cast::<u8>(), slots::ptr(slot).add(slots::edges_offset()), bytes);
@@ -266,8 +271,5 @@ pub async fn edge_task() {
         }
         PUBLISHED.fetch_add(1, SeqCst);
         EDGE_US.fetch_add(edge_us, SeqCst);
-        // On core 0 the robot executor (priority 2) does not preempt this one (priority 1): let it
-        // take the result now, not when this task next waits (measured: 3.7 ms -> 11 us).
-        embassy_futures::yield_now().await;
     }
 }

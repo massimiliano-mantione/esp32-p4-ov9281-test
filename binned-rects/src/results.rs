@@ -3,19 +3,11 @@
 //! rectangle, best first, at most `MAX_FRAME_EDGES` in all).
 //!
 //! Core 0's edge task (`edge_task.rs`) runs the detector on each rectangle as soon as the camera
-//! core has completed it, and publishes the frame's result when its last rectangle is done.
-//! Delivery is "latest wins", through a triple buffer (`Publisher` in the edge task, `Receiver`
-//! in the robot task): no copies (a result is ~4 KB) and no lock; the robot reads the newest
-//! result in place and sees from `seq` how many it missed.
+//! core has completed it, and when its last rectangle is done hands the result (in place, ~4 KB)
+//! to the robot step (`robot.rs`) in the same loop.
 
 // Fields not read on the board yet are the interface for the robot logic.
 #![allow(dead_code)]
-
-use core::future::poll_fn;
-use core::sync::atomic::{AtomicPtr, AtomicU8, Ordering::SeqCst};
-use core::task::Poll;
-
-use embassy_sync::waitqueue::AtomicWaker;
 
 pub use crate::edges::Edge;
 use crate::edges::{self, EdgeDetector, EdgeParams, RectGeom, Tables, MAX_PER_RECT};
@@ -44,11 +36,11 @@ pub struct RectResult {
 
 #[derive(Clone, Copy, Debug)]
 pub struct FrameResult {
-    /// Results published so far (from 1): a jump means core 0 missed some.
+    /// Frames completed by the edge task so far (from 1).
     pub seq: u32,
     /// Frame number (as in the slot headers).
     pub frame: u32,
-    /// Last slice of the frame in memory, and result published (us, low 32 bits).
+    /// Last slice of the frame in memory, and result complete (us, low 32 bits).
     pub t_last_slice_us: u32,
     pub t_ready_us: u32,
     /// Camera-core time spent on this frame: encoding, edge detection, copying to slots.
@@ -115,84 +107,6 @@ impl FrameResult {
         self.edgels = 0;
         self.edges_dropped = 0;
         self.n_edges = 0;
-    }
-}
-
-// ---------------------------------------------------------------------------------------------
-// Camera core -> core 0, latest result wins: a triple buffer.
-// ---------------------------------------------------------------------------------------------
-
-/// The three buffers (allocated by `Publisher::new`).
-static BUFFERS: AtomicPtr<FrameResult> = AtomicPtr::new(core::ptr::null_mut());
-/// The buffer in the middle (bits 0..1) and whether it holds a result not taken yet (`FRESH`).
-/// The publisher owns one other buffer (the back one), the receiver the third (the front one).
-static MIDDLE: AtomicU8 = AtomicU8::new(1);
-const FRESH: u8 = 4;
-static WAKER: AtomicWaker = AtomicWaker::new();
-
-fn buffer(i: u8) -> *mut FrameResult {
-    unsafe { BUFFERS.load(SeqCst).add(i as usize) }
-}
-
-/// The camera core's end (one only).
-pub struct Publisher {
-    back: u8,
-    last: u8,
-    seq: u32,
-}
-
-impl Publisher {
-    pub fn new() -> Self {
-        assert!(BUFFERS.load(SeqCst).is_null(), "one publisher only");
-        // Three zeroed results, built in place (no stack temporaries).
-        let p = unsafe { alloc::boxed::Box::<[FrameResult; 3]>::new_zeroed().assume_init() };
-        BUFFERS.store(alloc::boxed::Box::into_raw(p).cast(), SeqCst);
-        Self { back: 0, last: 1, seq: 0 }
-    }
-
-    /// The result being built.
-    pub fn back(&mut self) -> &mut FrameResult {
-        unsafe { &mut *buffer(self.back) }
-    }
-
-    /// The last result published (read-only: the receiver may be reading it too).
-    pub fn last(&self) -> &FrameResult {
-        unsafe { &*buffer(self.last) }
-    }
-
-    /// Publish the back buffer (setting its `seq`) and take the middle one as the next back one.
-    pub fn publish(&mut self) {
-        self.seq = self.seq.wrapping_add(1);
-        self.back().seq = self.seq;
-        let old = MIDDLE.swap(self.back | FRESH, SeqCst);
-        (self.last, self.back) = (self.back, old & 3);
-        WAKER.wake();
-    }
-}
-
-/// Core 0's end (one only).
-pub struct Receiver {
-    front: u8,
-}
-
-impl Receiver {
-    pub const fn new() -> Self {
-        Self { front: 2 }
-    }
-
-    /// The newest result not received yet (waits for one). Valid until the next call.
-    pub async fn next(&mut self) -> &FrameResult {
-        poll_fn(|cx| {
-            WAKER.register(cx.waker());
-            if MIDDLE.load(SeqCst) & FRESH == 0 {
-                return Poll::Pending;
-            }
-            let old = MIDDLE.swap(self.front, SeqCst);
-            self.front = old & 3;
-            Poll::Ready(())
-        })
-        .await;
-        unsafe { &*buffer(self.front) }
     }
 }
 

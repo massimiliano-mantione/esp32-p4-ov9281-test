@@ -34,10 +34,9 @@ user's call (ota-test protocol integration, real edge detection, companding retu
   after a torn one.
 - Core 0 `capture_test` task (`CAPTURE_TEST`): raw, processed, both (reference check of the saved
   rects against the saved raw frame), recorder + freeze, pool limit; `STRESS_TEST`.
-- `results.rs`: `FrameResult`/`RectResult` (per-rect counts + up to 160 segments), lock-free
-  triple buffer (`Publisher` in the edge task, `Receiver` in the robot task; latest wins, `seq`
-  shows misses), `FrameEdges` (detector + params + tables + edgel budget), `check_edges` (PIE vs
-  scalar masks at start-up). `Command::MoveX` moves rectangles (applied in `FrameState::start`).
+- `results.rs`: `FrameResult`/`RectResult` (per-rect counts + up to 160 segments; one boxed
+  result in the edge task, built in place and handed to the robot step), `FrameEdges`
+  (detector + params + tables + edgel budget), `check_edges` (PIE vs scalar masks at start-up). `Command::MoveX` moves rectangles (applied in `FrameState::start`).
 - Edge detection (step 8, `edges.rs`, kernels in `asm/edges_pie.S`) runs on core 0: `edge_task.rs`
   (`InterruptExecutor<3>` on FROM_CPU_INTR3, priority 1; PIE enabled on core 0). The camera core
   describes each frame in a `Job` per encoder output buffer (`JobWriter`: start / rect_done +
@@ -45,9 +44,12 @@ user's call (ota-test protocol integration, real edge detection, companding retu
   Core 0 also writes the segments into saved slots (sets `edges_bytes` after the camera core's
   header). The detector is built and benchmarked on the camera core at set-up, then handed over
   (`set_detector`). `tools/slots.py edges` checks board vs host (`tools/edges-host`, same edges.rs).
-- Core 0 `robot_task` runs on an `InterruptExecutor<2>` (FROM_CPU_INTR2, priority 2): in the
-  thread executor the report printing and the capture test made it miss results. It drives the
-  line-follower `HEAD_SWEEP` via `MoveX` (applied on the next frame).
+- Robot logic: `robot.rs`, `Logic::step(&FrameResult)`, synchronous, called by `edge_task` right
+  after a frame's last rectangle (same loop: no executor, no channel, no preemption of the
+  detector; the step must stay short and never wait). It keeps the statistics the report prints
+  (`robot::STEPS`, latency last slice -> step, step time) and drives the line-follower
+  `HEAD_SWEEP` via `MoveX` (applied on the next frame). The robot used to be a separate task on an
+  `InterruptExecutor<2>` (priority 2) fed by a triple buffer.
 - Console (step 7): UART0 (CH343) reprogrammed to `CONSOLE_BAUD` = 4 Mbaud at start-up (esp-hal
   `UartTx`, forgotten; printing stays on the ROM). `scratchpad/run.sh` passes `--monitor-baud`
   for binned-rects only (spikes stay at 115200). Bootloader lines are lost.
@@ -85,8 +87,8 @@ user's call (ota-test protocol integration, real edge detection, companding retu
   the edge detector cost ~1400 cycles per rect; removing them (row tags for the label rows, border
   rows zeroed by the PIE kernel, a kept `found`) saved ~80k cycles per frame. Avoid small
   per-call fills in hot paths.
-- On core 0 the priority-2 interrupt executor did not preempt the priority-1 one (hand-off 3.7 ms
-  until the edge task yielded): long tasks there must yield.
+- On core 0 a priority-2 interrupt executor did not preempt the priority-1 one (hand-off 3.7 ms
+  until the edge task yielded; cause not found): don't count on executor preemption on core 0.
 - PIE scalar operands are x8..x15 only (a0-a5, s0, s1): `esp.movx.w.sar t0` does not assemble.
 - Scalar loops over encoder outputs cost ~28 cycles/px even cache-hot: per-pixel work on a whole
   frame must be PIE.

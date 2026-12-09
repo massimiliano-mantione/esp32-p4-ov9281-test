@@ -41,6 +41,7 @@ mod edges;
 mod rects;
 mod results;
 mod ring;
+mod robot;
 mod sensor;
 mod slots;
 
@@ -1875,11 +1876,8 @@ async fn main(spawner: Spawner) {
     while !STREAMING.load(SeqCst) {
         Timer::after(EDuration::from_millis(10)).await;
     }
-    // The robot logic preempts the report and test tasks: its own interrupt executor on core 0.
-    static ROBOT_EXECUTOR: StaticCell<InterruptExecutor<2>> = StaticCell::new();
-    let robot = ROBOT_EXECUTOR.init(InterruptExecutor::new(p.FROM_CPU_INTR2)).start(esp_hal::interrupt::Priority::Priority2);
-    robot.spawn(robot_task().expect("robot task"));
-    // Edge detection: below the robot logic, above the report and the tests (thread mode).
+    // Edge detection and the robot step after each frame (one loop): above the report and the
+    // tests (thread mode).
     enable_pie();
     static EDGE_EXECUTOR: StaticCell<InterruptExecutor<3>> = StaticCell::new();
     let edges = EDGE_EXECUTOR.init(InterruptExecutor::new(p.FROM_CPU_INTR3)).start(esp_hal::interrupt::Priority::Priority1);
@@ -1932,21 +1930,21 @@ async fn report_loop() -> ! {
         let abandoned = edge_task::ABANDONED.swap(0, SeqCst);
         // Detector phases on core 0 (cycles and instructions per published frame).
         let phases: [u32; 6] = core::array::from_fn(|k| edges::PROFILE[k].swap(0, SeqCst) / published.max(1));
-        let got = RESULTS_GOT.swap(0, SeqCst);
-        let (missed, lat_avg) = (RESULTS_MISSED.swap(0, SeqCst), RESULT_LAT_SUM.swap(0, SeqCst) / got.max(1));
-        let (lat_max, handoff_max) = (RESULT_LAT_MAX.swap(0, SeqCst), HANDOFF_MAX.swap(0, SeqCst));
-        let (lag_min, lag_max_moves) = (MOVE_LAG_MIN.swap(u32::MAX, SeqCst), MOVE_LAG_MAX.swap(0, SeqCst));
+        let got = robot::STEPS.swap(0, SeqCst);
+        let lat_avg = robot::LAT_SUM.swap(0, SeqCst) / got.max(1);
+        let (lat_max, step_max) = (robot::LAT_MAX.swap(0, SeqCst), robot::STEP_MAX.swap(0, SeqCst));
+        let (lag_min, lag_max_moves) = (robot::MOVE_LAG_MIN.swap(u32::MAX, SeqCst), robot::MOVE_LAG_MAX.swap(0, SeqCst));
         let frame_us = 1e6 / fps.max(1.0);
         log::info!(
-            "  results on core 0: {got} (missed {missed}), last slice -> core 0 avg {lat_avg} max {lat_max} us, \
-             hand-off max {handoff_max} us | edgels {} segments {} (max {}, dropped {}) per frame, {} truncated \
+            "  robot steps on core 0: {got}, last slice -> step avg {lat_avg} max {lat_max} us, \
+             step max {step_max} us | edgels {} segments {} (max {}, dropped {}) per frame, {} truncated \
              | budget per frame {frame_us:.0} us: camera core encode {encode_us}, idle {:.0}% | core 0 edges {edge_us} \
              us per frame, load {edge_load:.0}%, {abandoned} frames abandoned{}{}",
-            EDGELS_SUM.swap(0, SeqCst) / got.max(1),
-            SEGMENTS_SUM.swap(0, SeqCst) / got.max(1),
-            SEGMENTS_MAX.swap(0, SeqCst),
-            SEGMENTS_DROPPED.swap(0, SeqCst),
-            TRUNCATED.swap(0, SeqCst),
+            robot::EDGELS_SUM.swap(0, SeqCst) / got.max(1),
+            robot::SEGMENTS_SUM.swap(0, SeqCst) / got.max(1),
+            robot::SEGMENTS_MAX.swap(0, SeqCst),
+            robot::SEGMENTS_DROPPED.swap(0, SeqCst),
+            robot::TRUNCATED.swap(0, SeqCst),
             100.0 - busy,
             if edges::PROFILE_PHASES {
                 alloc::format!(
@@ -2014,15 +2012,15 @@ async fn report_loop() -> ! {
             let _ = PREVIEW_STATE.compare_exchange(PREVIEW_IDLE, PREVIEW_WANTED, SeqCst, SeqCst);
         }
         if EDGE_PRINT_EVERY_REPORTS > 0 && reports % EDGE_PRINT_EVERY_REPORTS == 5 {
-            if EDGE_SNAPSHOT.load(SeqCst).is_null() {
-                EDGE_SNAPSHOT.store(alloc::boxed::Box::into_raw(FrameResult::boxed()), SeqCst);
+            if robot::EDGE_SNAPSHOT.load(SeqCst).is_null() {
+                robot::EDGE_SNAPSHOT.store(alloc::boxed::Box::into_raw(FrameResult::boxed()), SeqCst);
             }
-            let _ = EDGE_PRINT.compare_exchange(PREVIEW_IDLE, PREVIEW_WANTED, SeqCst, SeqCst);
+            let _ = robot::EDGE_PRINT.compare_exchange(PREVIEW_IDLE, PREVIEW_WANTED, SeqCst, SeqCst);
         }
-        if EDGE_PRINT.load(SeqCst) == PREVIEW_READY {
+        if robot::EDGE_PRINT.load(SeqCst) == PREVIEW_READY {
             // READY: this task owns the snapshot until it sets IDLE.
-            print_edges(unsafe { &*EDGE_SNAPSHOT.load(SeqCst) });
-            EDGE_PRINT.store(PREVIEW_IDLE, SeqCst);
+            print_edges(unsafe { &*robot::EDGE_SNAPSHOT.load(SeqCst) });
+            robot::EDGE_PRINT.store(PREVIEW_IDLE, SeqCst);
         }
         if PREVIEW_STATE.load(SeqCst) == PREVIEW_READY {
             // READY: this core owns PREVIEW until it sets IDLE.
@@ -2031,88 +2029,6 @@ async fn report_loop() -> ! {
             print_preview("rects gray", &p.gray, 15);
             print_preview("rects gradient", &p.gradient, 40);
             PREVIEW_STATE.store(PREVIEW_IDLE, SeqCst);
-        }
-    }
-}
-
-// ---------------------------------------------------------------------------------------------
-// Robot logic placeholder (core 0): consumes the results.
-// ---------------------------------------------------------------------------------------------
-
-static RESULTS_GOT: AtomicU32 = AtomicU32::new(0);
-static RESULTS_MISSED: AtomicU32 = AtomicU32::new(0);
-static RESULT_LAT_SUM: AtomicU32 = AtomicU32::new(0); // last slice in memory -> result on core 0, us
-static RESULT_LAT_MAX: AtomicU32 = AtomicU32::new(0);
-static HANDOFF_MAX: AtomicU32 = AtomicU32::new(0); // result published -> on core 0, us
-static EDGELS_SUM: AtomicU32 = AtomicU32::new(0); // edgels / segments of the results received
-static SEGMENTS_SUM: AtomicU32 = AtomicU32::new(0);
-static SEGMENTS_MAX: AtomicU32 = AtomicU32::new(0);
-static SEGMENTS_DROPPED: AtomicU32 = AtomicU32::new(0);
-static TRUNCATED: AtomicU32 = AtomicU32::new(0); // results with rectangles cut by the edgel budget
-/// A copy of one result for the report to print (`EDGE_PRINT_*`): the report sets WANTED, the
-/// robot task fills `EDGE_SNAPSHOT` (allocated by the report) and sets READY.
-static EDGE_PRINT: AtomicU8 = AtomicU8::new(PREVIEW_IDLE);
-static EDGE_SNAPSHOT: core::sync::atomic::AtomicPtr<FrameResult> = core::sync::atomic::AtomicPtr::new(ptr::null_mut());
-static MOVE_LAG_MIN: AtomicU32 = AtomicU32::new(u32::MAX); // frames from the result that asked for a move to the first frame with it
-static MOVE_LAG_MAX: AtomicU32 = AtomicU32::new(0);
-
-#[embassy_executor::task]
-async fn robot_task() {
-    let mut rx = results::Receiver::new();
-    let mut last_seq = 0u32;
-    // Line follower head sweep: the position asked for, and the frame whose result asked.
-    let mut pending: Option<(u16, u32)> = None;
-    let mut sweep_k = 0u32;
-    loop {
-        let r = rx.next().await;
-        let now = now_us();
-        RESULTS_GOT.fetch_add(1, SeqCst);
-        if last_seq != 0 {
-            RESULTS_MISSED.fetch_add(r.seq.wrapping_sub(last_seq).wrapping_sub(1), SeqCst);
-        }
-        last_seq = r.seq;
-        let latency = now.wrapping_sub(r.t_last_slice_us);
-        RESULT_LAT_SUM.fetch_add(latency, SeqCst);
-        RESULT_LAT_MAX.fetch_max(latency, SeqCst);
-        HANDOFF_MAX.fetch_max(now.wrapping_sub(r.t_ready_us), SeqCst);
-        EDGELS_SUM.fetch_add(r.edgels, SeqCst);
-        SEGMENTS_SUM.fetch_add(r.n_edges as u32, SeqCst);
-        SEGMENTS_MAX.fetch_max(r.n_edges as u32, SeqCst);
-        SEGMENTS_DROPPED.fetch_add(r.edges_dropped as u32, SeqCst);
-        if r.rects().iter().any(|x| x.truncated) {
-            TRUNCATED.fetch_add(1, SeqCst);
-        }
-        if EDGE_PRINT.load(SeqCst) == PREVIEW_WANTED {
-            let p = EDGE_SNAPSHOT.load(SeqCst);
-            if !p.is_null() {
-                // WANTED: this task owns the snapshot until it publishes READY.
-                unsafe { *p = *r };
-                EDGE_PRINT.store(PREVIEW_READY, SeqCst);
-            }
-        }
-
-        if ROBOT == Robot::LineFollower && HEAD_SWEEP && r.n_rects > 0 {
-            let x_now = r.rects[0].x;
-            match pending {
-                Some((x, asked_at)) if x == x_now => {
-                    let lag = r.frame.wrapping_sub(asked_at);
-                    MOVE_LAG_MIN.fetch_min(lag, SeqCst);
-                    MOVE_LAG_MAX.fetch_max(lag, SeqCst);
-                    pending = None;
-                }
-                Some(_) => continue, // not applied yet
-                None => {}
-            }
-            // Next position: back and forth across the window, 8 px at bin 1.
-            let w = (LF_WIDTH) as u32;
-            let step = 8 * LF_BIN as u32;
-            let (lo, hi) = (8 * LF_BIN as u32, WIDTH - 8 * LF_BIN as u32 - w);
-            let n = (hi - lo) / step;
-            sweep_k = (sweep_k + 1) % (2 * n);
-            let x = (lo + step * if sweep_k < n { sweep_k } else { 2 * n - sweep_k }) as u16;
-            if COMMANDS.try_send(Command::MoveX { first: 0, last: r.n_rects - 1, x }).is_ok() {
-                pending = Some((x, r.frame));
-            }
         }
     }
 }
