@@ -1,29 +1,23 @@
-//! OV9281 at full resolution (no sensor binning) on ESP32-P4 rev v1.3, bare metal on esp-hal,
-//! processed "racing the beam": the frame never exists whole in memory.
+//! OV9281 2x2 binned (by the sensor) on ESP32-P4 rev v1.3, esp-hal + Embassy on both cores,
+//! processed "racing the beam" (step 3 of the plan in README.md).
 //!
-//! Derived from `../plain-esp32-hal` (same sensor, CSI/ISP path, ring encoder and report); what
-//! changes (see README.md for the measurements):
-//!   - the sensor runs without binning, cropped to the image circle of the fisheye: `WIDTH` x 800;
-//!   - the DMA writes the frame in `SLICES` slices of `SLICE_ROWS` rows into a ring of `SLOTS`
-//!     slice buffers (DW-GDMA linked-list mode, the CSI bridge ending a DMA block every
-//!     `SLICE_BURSTS` bursts): slice n of the stream lands in slot n % SLOTS;
-//!   - the block-done interrupt of each slice publishes it (`READY`): no timing model, no alarms;
-//!   - the ring encoder runs at full resolution (`RING_BIN` = 1) on the floor area the robot does
-//!     not hide (`ring_geometry`: lens and robot model), and writes its output into two output
-//!     slices in turn (ping-pong), for a consumer on the other core (not written yet).
-//!
-//! Pipeline (no ISP processing: the ISP is only set up as the input stage, in bypass mode):
-//!   OV9281 --(2-lane MIPI CSI, RAW8)--> CSI host + bridge --> DW-GDMA --> SLOTS slice buffers
+//! - The sensor outputs a `WIDTH` x `HEIGHT` window of its binned image (horizontal and vertical
+//!   crop, `Sensor::set_mode_binned`).
+//! - The DMA writes each frame in `SLICES` slices of `SLICE_ROWS` rows into a ring of `SLOTS` slice
+//!   buffers (DW-GDMA linked-list mode, the CSI bridge ending a block every `SLICE_BURSTS`
+//!   bursts): slice n of the stream lands in slot n % SLOTS. The block-done interrupt publishes it
+//!   (`READY`) and wakes the camera task.
+//! - Core 1 is the camera core: it owns the sensor (SCCB), the receive path and its interrupts,
+//!   and runs one Embassy task that processes every slice as soon as it lands (for now the ring
+//!   encoder of ../no-hardware-binning, at the sensor's binned resolution) and restarts the receive
+//!   path when no slice arrives for `STALL_US` (the stall watchdog).
+//! - Core 0 runs the report (once a second, previews every 10 s); later the robot logic.
 //!
 //! Slot reuse: once block n + SLOTS - 1 is complete, the DMA writes slice n + SLOTS into slice n's
-//! slot. So slice n can be processed while fewer than SLOTS - 1 slices after it are complete, i.e.
-//! within SLOTS - 1 slice periods (plus the vertical blanking if it falls in between). Each slice
-//! is checked: skipped (already being overwritten when its turn came) and torn (overwritten while
-//! it was processed: by the READY count, and by its first cache line changing). A frame with such a
-//! slice is dropped, and processing resumes with the first slice of a later frame.
+//! slot, so slice n must be processed within SLOTS - 1 slice periods. Skipped (overwritten before
+//! its turn) and torn (overwritten while processed) slices drop their frame.
 //!
-//! Core 0 runs initialisation, the interrupt handlers (DMA, CSI errors) and the report loop; core 1
-//! only processing, polling `READY`.
+//! Only the camera task uses the PIE on core 1 (esp-rtos does not save the q registers).
 
 #![no_std]
 #![no_main]
@@ -33,26 +27,33 @@ extern crate alloc;
 mod camera;
 mod console;
 mod fmath;
-mod probe;
 mod ring;
 mod sensor;
 
 use alloc::string::String;
 use core::cell::UnsafeCell;
+use core::future::poll_fn;
 use core::mem::MaybeUninit;
 use core::ptr;
 use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU8, Ordering::SeqCst};
+use core::task::Poll;
 
+use embassy_executor::Spawner;
+use embassy_futures::select::{Either, select};
+use embassy_sync::waitqueue::AtomicWaker;
+use embassy_time::{Duration as EDuration, Ticker, Timer};
 use esp_hal::{
     clock::{ClockConfig, ll::*},
     handler,
     i2c::master::{Config as I2cConfig, I2c},
     interrupt::{self, Priority},
-    main,
-    peripherals::Interrupt,
-    system::{CpuControl, Stack},
-    time::{Duration, Instant, Rate},
+    peripherals::{GPIO7, GPIO8, I2C0, Interrupt},
+    system::Stack,
+    time::{Instant, Rate},
+    timer::timg::TimerGroup,
 };
+use esp_rtos::embassy::Executor;
+use static_cell::StaticCell;
 
 #[allow(unused_imports)]
 use fmath::F32Ext;
@@ -71,27 +72,23 @@ const SCCB_CANDIDATE_ADDRS: [u8; 3] = [0x60, 0x70, 0x10];
 const MIPI_PHY_LDO_MV: i32 = 2500;
 
 // ---------------------------------------------------------------------------------------------
-// Sensor mode: full resolution, cropped to the image circle.
+// Sensor mode: 2x2 binned, cropped.
 // ---------------------------------------------------------------------------------------------
 
-/// Columns of the crop (a multiple of 16), centred on the array (plus `X_SHIFT`). The image circle
-/// of the lens up to 90 degrees has a radius of ~385 px; the encoder keeps 24 px from the edges.
-const WIDTH: u32 = 832;
+/// Output window in binned pixels (width a multiple of 32, so that 16-row slices are whole
+/// 512-byte bursts), centred on the binned image plus the shifts. Minisumo: the ring out to the
+/// horizon is r = 193 (2.14 px per degree), and the encoder keeps 24 px from the left and right
+/// edges: 448 x 400.
+const WIDTH: u32 = 448;
+const HEIGHT: u32 = 400;
 const X_SHIFT: i16 = 0;
-const HEIGHT: u32 = sensor::FULL_HEIGHT as u32;
+const Y_SHIFT: i16 = 0;
 
-/// Line length (register units: 2 pixel clocks at 160 MHz -> 9.1 us at 728, 15 us at 1200).
-/// Measured (`SWEEP`): below 728 the stream never starts; at 728 the receive path alone runs up
-/// to 129 fps (VTS 850). The line is made longer than that on purpose: the processing of a slice
-/// of the front (image top) takes up to 2x its arrival time even at 15 us per line, and the slack
-/// of the slot ring (10 slices) must absorb the lag (README.md, "Frame rate").
-const HTS: u16 = 1200;
-/// Frame length in lines; frame rate = 1 / (VTS * line time). Measured: at least ~840..900
-/// lines (40..100 lines of blanking, depending on HTS), else the first frame never ends (frame
-/// boundary errors, the bridge never flushes the frame's tail) and the DMA waits forever.
-/// HTS 1200 / VTS 850 = 78.4 fps: the highest rate at which every frame is processed (98.5 %
-/// load of core 1); VTS 900 = 74.1 fps leaves 7 % of margin.
-const VTS: u16 = 850;
+/// Line length (register units: 2 pixel clocks at 160 MHz -> 9.1 us at 728). Shorter lines never
+/// stream (measured in both binned and full-resolution modes).
+const HTS: u16 = 728;
+/// Frame length in lines (frame rate = 1 / (VTS x line time)): 471 = 232.7 fps at 400 rows.
+const VTS: u16 = 700;
 /// Exposure time; must stay below (VTS - 10) lines.
 const EXPOSURE_US: u32 = 1820;
 /// Analog gain, 0x3509 (0x10 = 1x, 4 fractional bits).
@@ -100,8 +97,8 @@ const MAX_EXPOSURE_MARGIN: u32 = 10;
 /// ISP (bypass) clock: PLL_F240M / (ISP_DIV + 1).
 const ISP_DIV: u32 = 1;
 
-const fn line_ns() -> u32 {
-    2 * HTS as u32 * 1000 / 160
+const fn line_ns(hts: u16) -> u32 {
+    2 * hts as u32 * 1000 / 160
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -112,12 +109,12 @@ const fn line_ns() -> u32 {
 const BURST_WORDS: u32 = 64;
 const ROW_BYTES: usize = WIDTH as usize;
 /// Rows per slice (must divide HEIGHT; a slice must be whole bursts and whole cache lines).
-const SLICE_ROWS: usize = 32;
+const SLICE_ROWS: usize = 16;
 const SLICE_BYTES: usize = SLICE_ROWS * ROW_BYTES;
 const SLICES: usize = HEIGHT as usize / SLICE_ROWS;
 const SLICE_BURSTS: u32 = (SLICE_BYTES / (BURST_WORDS as usize * 8)) as u32;
 /// Slice buffers in the DMA ring.
-const SLOTS: usize = 11;
+const SLOTS: usize = 16;
 const CACHE_LINE: usize = 64;
 const _: () = assert!(
     HEIGHT as usize % SLICE_ROWS == 0
@@ -142,34 +139,35 @@ const READY_SLOTS: usize = (2 * SLOTS).next_power_of_two();
 
 /// Check every slice for torn reads (overwritten while processed) by its first cache line.
 const VERIFY: bool = true;
-/// Measure the sensor's limits instead of running the pipeline: stream each (HTS, VTS) of
-/// `SWEEP_HTS` x `SWEEP_VTS` for `SWEEP_MS` and log the frame rate and the errors.
+/// Measure the sensor's limits instead of running the pipeline: for each window of
+/// `SWEEP_WINDOWS`, stream each (HTS, VTS) of `SWEEP_HTS` x (rows + `SWEEP_BLANKING`) for
+/// `SWEEP_MS` and log the frame rate and the errors.
 const SWEEP: bool = false;
-const SWEEP_HTS: &[u16] = &[650, 700, 728, 800, 850, 900, 1000];
-const SWEEP_VTS: &[u16] = &[810, 820, 830, 840, 850, 870, 900, 950, 1000, 1100];
+/// (width, height, y_shift).
+const SWEEP_WINDOWS: &[(u16, u16, i16)] = &[(448, 400, 0), (448, 208, 0), (448, 208, -96), (448, 208, 96)];
+const SWEEP_HTS: &[u16] = &[728];
+const SWEEP_BLANKING: &[u16] = &[10, 20, 30, 40, 50, 71];
 const SWEEP_MS: u64 = 300;
-/// Test of the stall watchdog: stop the receiver once, at this report.
+/// Test of the stall watchdog: the camera core stops the receiver once, at this report.
 const TEST_STALL_AT_REPORT: Option<u32> = None;
 /// Log the DMA and CSI bridge state with every report.
 const DEBUG_DMA: bool = false;
-/// Run the DMA probes (`probe.rs`, in the 640x400 binned mode) instead of the pipeline.
-const PROBE: bool = false;
 
-/// Priority of the pipeline's interrupts.
+/// Priority of the pipeline's interrupts (core 1). esp-rtos' scheduler uses priority 1.
 const ISR_PRIORITY: Priority = Priority::Priority2;
 
-const REPORT_EVERY: Duration = Duration::from_secs(1);
+const REPORT_EVERY: EDuration = EDuration::from_secs(1);
 const PREVIEW_EVERY_REPORTS: u32 = 10;
 
 // ---------------------------------------------------------------------------------------------
 // Ring: the floor area the robot does not hide, from the lens and robot model.
 // ---------------------------------------------------------------------------------------------
 
-/// Extra binning of the encoded ring: none, the whole point of this version.
+/// Extra binning in the encoder: none (the sensor bins).
 const RING_BIN: usize = 1;
-/// Lens: equidistant fisheye, 187 degrees over the 800 rows (4.28 px per degree, 90 degrees at
-/// r = 385 px), centred on the crop.
-const PX_PER_DEG: f32 = 4.28;
+/// Lens: equidistant fisheye, 4.28 px per degree at full resolution, 2.14 binned (90 degrees at
+/// r = 193), centred on the binned image.
+const PX_PER_DEG: f32 = 2.14;
 /// Robot model (mm): camera above the centre of a square robot, a block `ROBOT_TOP` high whose
 /// front slopes from the centre line (`SLOPE_FROM`) down to the blade tip on the floor.
 const CAMERA_HEIGHT: f32 = 50.0;
@@ -177,13 +175,13 @@ const ROBOT_HALF: f32 = 50.0;
 const ROBOT_TOP: f32 = 30.0;
 const SLOPE_FROM: f32 = 0.0;
 
-/// Sides: floor visible from 68 degrees (125 mm from the centre), back corners from 74 degrees,
-/// straight ahead from 45 degrees (the blade tip), out to the horizon (90 degrees).
+/// Sides: floor visible from 68 degrees, back corners from 74, straight ahead from 45 (the blade
+/// tip), out to the horizon (90 degrees).
 fn ring_geometry() -> RingGeometry {
     let px_per_rad = PX_PER_DEG * 180.0 / core::f32::consts::PI;
     RingGeometry {
-        cx: (WIDTH as f32 - 1.0) / 2.0 - X_SHIFT as f32, // the lens is centred on the array
-        cy: (HEIGHT as f32 - 1.0) / 2.0,
+        cx: (WIDTH as f32 - 1.0) / 2.0 - X_SHIFT as f32,
+        cy: (HEIGHT as f32 - 1.0) / 2.0 - Y_SHIFT as f32,
         r_in: 0.0,
         r_out: PX_PER_DEG * 90.0,
         occluder: Some(Occluder::sloped_box(px_per_rad, CAMERA_HEIGHT, ROBOT_HALF, ROBOT_TOP, SLOPE_FROM)),
@@ -228,12 +226,12 @@ fn slot_buf(slot: usize) -> *mut u8 {
     unsafe { (&raw mut SLOT_MEM).cast::<u8>().add(slot * SLICE_BYTES) }
 }
 
-/// Stack of core 1 (processing).
-const PROCESSING_STACK: usize = 16 * 1024;
-static mut APP_CORE_STACK: Stack<PROCESSING_STACK> = Stack::new();
+/// Stack of core 1's main thread, which runs the camera core's executor.
+const CAMERA_STACK: usize = 16 * 1024;
+static mut CAMERA_CORE_STACK: Stack<CAMERA_STACK> = Stack::new();
 
 // ---------------------------------------------------------------------------------------------
-// Interrupt side: DMA block done, CSI errors (core 0).
+// Interrupt side: DMA block done, CSI errors (core 1).
 // ---------------------------------------------------------------------------------------------
 
 /// Number of slices complete in memory since start (wrapping): slice number `n` (from 0) is frame
@@ -241,6 +239,8 @@ static mut APP_CORE_STACK: Stack<PROCESSING_STACK> = Stack::new();
 static READY: AtomicU32 = AtomicU32::new(0);
 /// Time (us, low 32 bits) at which each slice became complete.
 static READY_AT: [AtomicU32; READY_SLOTS] = [const { AtomicU32::new(0) }; READY_SLOTS];
+/// Woken when `READY` changes.
+static SLICE_WAKER: AtomicWaker = AtomicWaker::new();
 
 static CSI_ERRORS: AtomicU32 = AtomicU32::new(0);
 static CSI_ERROR_FLAGS: AtomicU32 = AtomicU32::new(0);
@@ -283,6 +283,7 @@ fn on_dma() {
         READY_AT[r.wrapping_add(i) as usize % READY_SLOTS].store(now, SeqCst);
     }
     READY.store(r.wrapping_add(ev.blocks), SeqCst);
+    SLICE_WAKER.wake();
 }
 
 #[handler(priority = ISR_PRIORITY)]
@@ -302,6 +303,7 @@ static SKIPPED: AtomicU32 = AtomicU32::new(0);
 static TORN: AtomicU32 = AtomicU32::new(0);
 static LAG_MAX: AtomicU32 = AtomicU32::new(0); // slices complete but not processed yet, at the start of one
 static WAKE_MAX: AtomicU32 = AtomicU32::new(0); // slice ready -> processing starts, us
+static WAKES: AtomicU32 = AtomicU32::new(0); // times the camera task waited for a slice
 static LATENCY_MAX: AtomicU32 = AtomicU32::new(0); // slice ready -> processed, us
 static LATENCY_SUM: AtomicU32 = AtomicU32::new(0);
 static LATENCY_N: AtomicU32 = AtomicU32::new(0);
@@ -314,17 +316,19 @@ static BUSY_MAX: AtomicU32 = AtomicU32::new(0); // longest slice, us
 static ENCODE_US: AtomicU32 = AtomicU32::new(0); // ring encoding time of the processed frames
 static STRETCH: AtomicU32 = AtomicU32::new(0); // gray stretch range of the last frame: lo | hi << 16
 
-/// Set by core 1 once its self-test and benchmark are done and it is polling for slices.
-static PROCESSING_READY: AtomicBool = AtomicBool::new(false);
+/// Set by the camera core once the stream runs (the report starts then).
+static STREAMING: AtomicBool = AtomicBool::new(false);
+/// Set by the report (core 0) to make the camera core stop the receiver once (watchdog test).
+static STOP_RECEIVER: AtomicBool = AtomicBool::new(false);
 
 const PREVIEW_COLS: usize = 64;
 const PREVIEW_ROWS: usize = 24;
 type PreviewSamples = [u8; PREVIEW_COLS * PREVIEW_ROWS];
 const OUTSIDE: u8 = 255;
 
-/// Preview handoff between the report loop (core 0) and processing (core 1): IDLE -> WANTED
-/// (core 0) -> READY (core 1, after filling `PREVIEW`) -> IDLE (core 0, after printing it). Whoever
-/// moved the state last owns `PREVIEW`.
+/// Preview handoff between the report (core 0) and the camera core: IDLE -> WANTED (core 0) ->
+/// READY (core 1, after filling `PREVIEW`) -> IDLE (core 0, after printing it). Whoever moved the
+/// state last owns `PREVIEW`.
 static PREVIEW_STATE: AtomicU8 = AtomicU8::new(PREVIEW_IDLE);
 const PREVIEW_IDLE: u8 = 0;
 const PREVIEW_WANTED: u8 = 1;
@@ -337,14 +341,20 @@ struct Preview {
     gradient: PreviewSamples,
 }
 
-struct IsrCell<T>(UnsafeCell<T>);
-unsafe impl<T> Sync for IsrCell<T> {}
+impl Preview {
+    const fn new() -> Self {
+        Self {
+            raw: [0; PREVIEW_COLS * PREVIEW_ROWS],
+            gray: [OUTSIDE; PREVIEW_COLS * PREVIEW_ROWS],
+            gradient: [OUTSIDE; PREVIEW_COLS * PREVIEW_ROWS],
+        }
+    }
+}
 
-static PREVIEW: IsrCell<Preview> = IsrCell(UnsafeCell::new(Preview {
-    raw: [0; PREVIEW_COLS * PREVIEW_ROWS],
-    gray: [OUTSIDE; PREVIEW_COLS * PREVIEW_ROWS],
-    gradient: [OUTSIDE; PREVIEW_COLS * PREVIEW_ROWS],
-}));
+struct SyncCell<T>(UnsafeCell<T>);
+unsafe impl<T> Sync for SyncCell<T> {}
+
+static PREVIEW: SyncCell<Preview> = SyncCell(UnsafeCell::new(Preview::new()));
 
 fn read_line(p: *const u8) -> [u8; CACHE_LINE] {
     core::array::from_fn(|i| unsafe { ptr::read_volatile(p.add(i)) })
@@ -386,8 +396,8 @@ impl FrameState {
         }
     }
 
-    /// The application's per-slice work: ring encoding, then whatever consumes the completed
-    /// output slices (here: the gray-stretch histogram and the preview), and preview sampling.
+    /// The per-slice work: ring encoding, then whatever consumes the completed output slices
+    /// (here: the gray-stretch histogram and the preview), and preview sampling.
     fn process(&mut self, k: usize, pixels: &[u8]) {
         let t = now_us();
         self.encoder.push_rows(k * SLICE_ROWS, pixels);
@@ -623,7 +633,7 @@ fn benchmark_ring_encoder(encoder: &mut RingEncoder) {
     log::info!("ring encoder: {us} us per frame ({cycles:.1} cycles per output pixel at {mhz} MHz)");
     log::info!(
         "ring encoder per slice ({SLICE_ROWS} rows, arriving every {} us at HTS {HTS}), us: {per_slice:?}",
-        SLICE_ROWS as u32 * line_ns() / 1000
+        SLICE_ROWS as u32 * line_ns(HTS) / 1000
     );
     let raw = |v: usize| -> *const u8 {
         let n = v / SLICE_ROWS;
@@ -638,40 +648,182 @@ fn enable_pie() {
     unsafe { core::arch::asm!("csrwi 0x7f2, 1") };
 }
 
-/// Moves the encoder (which holds raw pointers to its heap buffers) to core 1.
-struct SendCell<T>(T);
-unsafe impl<T> Send for SendCell<T> {}
+/// The receive path set up for the slice ring of a `width` x `height` window (`csi_init` resets
+/// everything it touches).
+fn start_receiver(width: u32, height: u32) -> Result<(), String> {
+    let slice_bytes = SLICE_ROWS * width as usize;
+    if slice_bytes > SLICE_BYTES || height as usize % SLICE_ROWS != 0 || slice_bytes % (BURST_WORDS as usize * 8) != 0 {
+        return Err(alloc::format!("window {width}x{height} does not fit the slices"));
+    }
+    let csi = camera::CsiConfig {
+        width,
+        height,
+        lanes: sensor::LANES,
+        lane_mbps: sensor::LANE_MBPS,
+        line_sync: false,
+        burst_words: BURST_WORDS,
+        block_bursts: (slice_bytes / (BURST_WORDS as usize * 8)) as u32,
+        isp_div: ISP_DIV,
+    };
+    camera::csi_init(&csi)?;
+    let slots: [*mut u8; SLOTS] = core::array::from_fn(slot_buf);
+    camera::dma_ring(&slots, slice_bytes, BURST_WORDS);
+    Ok(())
+}
 
-fn processing_core(mut encoder: RingEncoder) -> ! {
-    enable_pie();
+/// Program the sensor's window, timing, exposure and gain, in standby.
+fn configure_sensor(sensor: &mut Sensor, width: u16, height: u16, y_shift: i16, hts: u16, vts: u16) -> Result<u32, String> {
+    // The table ends by starting the stream: stop it, then set our timing in standby.
+    sensor.set_mode_binned(width, height, X_SHIFT, y_shift)?;
+    sensor.write(sensor::REG_MODE_SELECT, 0)?;
+    sensor.write16(sensor::REG_HTS, hts)?;
+    sensor.write16(sensor::REG_VTS, vts)?;
+    let line_us = line_ns(hts) as f32 / 1000.0;
+    let exposure = ((EXPOSURE_US as f32 / line_us) as u32).min(vts as u32 - MAX_EXPOSURE_MARGIN);
+    sensor.set_exposure_lines(exposure)?;
+    sensor.write(sensor::REG_GAIN, GAIN)?;
+    Ok(exposure)
+}
+
+/// Wait until `READY` differs from `seen`, for at most `STALL_US`: false on timeout.
+async fn wait_ready(seen: u32) -> bool {
+    let changed = poll_fn(|cx| {
+        SLICE_WAKER.register(cx.waker());
+        if READY.load(SeqCst) != seen { Poll::Ready(()) } else { Poll::Pending }
+    });
+    WAKES.fetch_add(1, SeqCst);
+    matches!(select(changed, Timer::after(EDuration::from_micros(STALL_US))).await, Either::First(()))
+}
+
+/// Stall watchdog: restart the receive path (sensor stopped meanwhile) and renumber the slices
+/// from a frame start in slot 0. Returns the new `READY`.
+async fn restart_receiver(sensor: &mut Sensor<'_>) -> u32 {
+    let r = READY.load(SeqCst);
+    let _ = sensor.stream(false);
+    camera::csi_stop();
+    Timer::after(EDuration::from_millis(2)).await;
+    if start_receiver(WIDTH, HEIGHT).is_ok() {
+        // The DMA is stopped: no interrupt can update READY now.
+        let restart_at = r.wrapping_add(1).next_multiple_of(RESTART_ALIGN);
+        JUMPED.fetch_add(restart_at.wrapping_sub(r), SeqCst);
+        READY.store(restart_at, SeqCst);
+        camera::csi_start();
+    }
+    let _ = sensor.stream(true);
+    RESTARTS.fetch_add(1, SeqCst);
+    READY.load(SeqCst)
+}
+
+/// Peripherals the camera core owns.
+struct CameraHw {
+    i2c: I2C0<'static>,
+    sda: GPIO7<'static>,
+    scl: GPIO8<'static>,
+}
+
+/// The camera core: set-up, self-test and benchmark, then the slice loop (never returns unless
+/// the set-up fails or `SWEEP` is on).
+#[embassy_executor::task]
+async fn camera_task(hw: CameraHw) {
+    if let Err(e) = camera_main(hw).await {
+        log::error!("camera failed: {e}\n{}", esp_alloc::HEAP.stats());
+    }
+}
+
+async fn camera_main(hw: CameraHw) -> Result<(), String> {
+    // ---- Ring encoder, self-test, benchmark ---------------------------------------------------
+    let t = Instant::now();
+    let mut encoder = RingEncoder::new(WIDTH as usize, HEIGHT as usize, RING_BIN, ring_geometry(), SLICE_ROWS / RING_BIN)?;
+    log::info!(
+        "ring encoder: {:?}, bin {RING_BIN}: {} output rows, {} pixels, output slices of {} rows ({} pixels max), \
+         {} B of heap (free now {} B), set up in {} ms",
+        encoder.geometry(),
+        encoder.rows().len(),
+        encoder.pixels(),
+        encoder.out_slice_rows(),
+        encoder.out_capacity(),
+        encoder.memory(),
+        esp_alloc::HEAP.free(),
+        t.elapsed().as_millis()
+    );
     check_ring_encoder();
     benchmark_ring_encoder(&mut encoder);
+
+    // ---- MIPI PHY power, SCCB and sensor ------------------------------------------------------
+    let (dref, mul) = camera::ldo_enable(MIPI_PHY_LDO_MV);
+    log::info!("MIPI PHY LDO on, {MIPI_PHY_LDO_MV} mV (dref {dref}, mul {mul})");
+    let i2c = I2c::new(hw.i2c, I2cConfig::default().with_frequency(Rate::from_khz(SCCB_FREQ_KHZ)))
+        .map_err(|e| alloc::format!("I2C: {e:?}"))?
+        .with_sda(hw.sda)
+        .with_scl(hw.scl);
+    let mut sensor = Sensor::detect(i2c, &SCCB_CANDIDATE_ADDRS)?;
+    log::info!("OV9281 found at 0x{:02x}", sensor.addr);
+
+    // Bound from this core: the interrupts are routed to core 1.
+    interrupt::bind_handler(Interrupt::DMA, on_dma);
+    interrupt::bind_handler(Interrupt::CSI, on_csi_error);
+
+    if SWEEP {
+        return sweep(&mut sensor).await;
+    }
+
+    let exposure = configure_sensor(&mut sensor, WIDTH as u16, HEIGHT as u16, Y_SHIFT, HTS, VTS)?;
+    let line_us = line_ns(HTS) as f32 / 1000.0;
+    let frame_us = line_us * VTS as f32;
+    log::info!(
+        "{WIDTH}x{HEIGHT} binned (shift {X_SHIFT}, {Y_SHIFT}), HTS {HTS} VTS {VTS}: line {line_us:.2} us, \
+         frame {:.3} ms ({:.1} fps), exposure {exposure} lines ({:.2} ms), gain 0x{GAIN:02x}, ISP clock {} MHz",
+        frame_us / 1000.0,
+        1e6 / frame_us,
+        line_us * exposure as f32 / 1000.0,
+        240 / (ISP_DIV + 1)
+    );
+    log::info!(
+        "{SLICES} slices of {SLICE_ROWS} rows ({SLICE_BYTES} B, {SLICE_BURSTS} bursts, {:.0} us of readout each) \
+         in {SLOTS} slots: each must be processed within {} slice periods ({:.0} us) of becoming ready",
+        SLICE_ROWS as f32 * line_us,
+        SLOTS - 1,
+        (SLOTS - 1) as f32 * SLICE_ROWS as f32 * line_us
+    );
+
+    // ---- Stream -------------------------------------------------------------------------------
+    start_receiver(WIDTH, HEIGHT)?;
+    camera::csi_start();
+    sensor.stream(true)?;
+    STREAMING.store(true, SeqCst);
+
     let mut frame = FrameState {
         complete: false,
         encoder,
         encode_us: 0,
         out_done: 0,
         want_preview: false,
-        preview: Preview {
-            raw: [0; PREVIEW_COLS * PREVIEW_ROWS],
-            gray: [OUTSIDE; PREVIEW_COLS * PREVIEW_ROWS],
-            gradient: [OUTSIDE; PREVIEW_COLS * PREVIEW_ROWS],
-        },
+        preview: Preview::new(),
     };
-    PROCESSING_READY.store(true, SeqCst);
     // Next slice to process (number as in READY, wrapping); starts at the first frame boundary.
     let mut next: Option<u32> = None;
     loop {
+        if STOP_RECEIVER.swap(false, SeqCst) {
+            log::warn!("TEST: stopping the receiver (the watchdog must restart it)");
+            camera::csi_stop();
+        }
         let ready = READY.load(SeqCst);
-        if ready == 0 {
+        let ahead = next.map_or(0, |n| ready.wrapping_sub(n) as i32);
+        if ready == 0 || ahead <= 0 {
+            if !wait_ready(ready).await {
+                // Nothing for STALL_US: restart, and resume at the first slice after the restart.
+                if next.is_some_and(|n| n % S != 0) {
+                    INCOMPLETE.fetch_add(1, SeqCst);
+                }
+                next = Some(restart_receiver(&mut sensor).await);
+                continue;
+            }
+            if next.is_none() {
+                next = Some(READY.load(SeqCst).next_multiple_of(S));
+            }
             continue;
         }
-        let n = *next.get_or_insert(ready.next_multiple_of(S));
-        let ahead = ready.wrapping_sub(n) as i32;
-        if ahead <= 0 {
-            core::hint::spin_loop();
-            continue;
-        }
+        let n = next.unwrap();
         let k = (n % S) as usize;
         if k == 0 {
             frame.start();
@@ -685,9 +837,8 @@ fn processing_core(mut encoder: RingEncoder) -> ! {
             INCOMPLETE.fetch_add(1, SeqCst);
             next = Some(ready.next_multiple_of(S));
             continue;
-        } else {
-            process_slice(n, k, ready_at, &mut frame);
         }
+        process_slice(n, k, ready_at, &mut frame);
         if !frame.complete {
             // Drop the rest of this frame and resynchronise on the first slice of the next one.
             INCOMPLETE.fetch_add(1, SeqCst);
@@ -701,16 +852,65 @@ fn processing_core(mut encoder: RingEncoder) -> ! {
     }
 }
 
+/// Sensor limits: for each window and (HTS, VTS), the measured frame rate (from the slice count)
+/// against the nominal one, and the CSI errors.
+async fn sweep(sensor: &mut Sensor<'_>) -> Result<(), String> {
+    log::info!("SWEEP: exposure {EXPOSURE_US} us (or VTS - 10 lines), {SWEEP_MS} ms per setting");
+    let mut started = false; // the DMA and bridge registers fault until csi_init enables them
+    for &(w, h, y_shift) in SWEEP_WINDOWS {
+        let slices = h as u32 / SLICE_ROWS as u32;
+        for &hts in SWEEP_HTS {
+            let mut line = String::new();
+            for &blank in SWEEP_BLANKING {
+                let vts = h + blank;
+                if started {
+                    camera::csi_stop();
+                }
+                started = true;
+                configure_sensor(sensor, w, h, y_shift, hts, vts)?;
+                Timer::after(EDuration::from_millis(5)).await;
+                start_receiver(w as u32, h as u32)?;
+                READY.store(0, SeqCst);
+                CSI_ERRORS.store(0, SeqCst);
+                CSI_ERROR_FLAGS.store(0, SeqCst);
+                camera::csi_start();
+                sensor.stream(true)?;
+                Timer::after(EDuration::from_millis(50)).await; // first frame (and its start-up error)
+                let (r0, e0) = (READY.load(SeqCst), CSI_ERRORS.load(SeqCst));
+                let t1 = Instant::now();
+                Timer::after(EDuration::from_millis(SWEEP_MS)).await;
+                let (r1, dt) = (READY.load(SeqCst), (Instant::now() - t1).as_micros() as f32);
+                let fps = r1.wrapping_sub(r0) as f32 / slices as f32 * 1e6 / dt;
+                let line_us = line_ns(hts) as f32 / 1000.0;
+                let nominal = 1e6 / (line_us * vts as f32);
+                let (errors, flags) = (CSI_ERRORS.load(SeqCst) - e0, CSI_ERROR_FLAGS.load(SeqCst));
+                let ok = errors == 0 && (fps - nominal).abs() < 0.02 * nominal;
+                log::info!(
+                    "SWEEP {w}x{h} (y shift {y_shift}) HTS {hts} ({line_us:.2} us) VTS {vts} (+{blank}): {fps:6.1} fps (nominal {nominal:6.1}), \
+                     CSI errors {errors} after start-up (flags 0x{flags:x}) {}",
+                    if ok { "OK" } else { "BAD" }
+                );
+                line += &alloc::format!(" +{blank}:{}", if ok { "ok" } else { "--" });
+                sensor.stream(false)?;
+            }
+            log::info!("SWEEP summary {w}x{h} (y shift {y_shift}) HTS {hts}:{line}");
+        }
+    }
+    camera::csi_stop();
+    log::info!("SWEEP done");
+    Ok(())
+}
+
 // ---------------------------------------------------------------------------------------------
-// Start-up (core 0).
+// Start-up and report (core 0).
 // ---------------------------------------------------------------------------------------------
 
-/// CPU 360 MHz from CPLL, memory and system bus 180 MHz, APB 90 MHz.
+/// CPU 360 MHz from CPLL, memory and system bus 180 MHz, APB 90 MHz; MPLL 400 MHz (PSRAM).
 fn clock_config_360() -> ClockConfig {
     ClockConfig {
         cpu_root_clk: Some(CpuRootClkConfig::Cpll),
         cpll_clk: Some(CpllClkConfig::_360),
-        mpll_clk: None,
+        mpll_clk: Some(MpllClkConfig::_400),
         cpu_clk: Some(CpuClkConfig::new(0)),
         mem_clk: Some(MemClkConfig::new(1)),
         sys_clk: Some(SysClkConfig::new(0)),
@@ -722,8 +922,8 @@ fn clock_config_360() -> ClockConfig {
     }
 }
 
-#[main]
-fn main() -> ! {
+#[esp_rtos::main]
+async fn main(_spawner: Spawner) {
     console::init_logger(log::LevelFilter::Info);
     let p = esp_hal::init(esp_hal::Config::default().with_cpu_clock(clock_config_360()));
     log::info!(
@@ -732,7 +932,7 @@ fn main() -> ! {
         esp_hal::clock::cpu_clock().as_mhz()
     );
 
-    // ---- Heap (low RAM first, then the bootloader's area, then the upper RAM) and slots ------
+    // ---- Heap (low RAM first, then the bootloader's area, then the upper RAM) and slots ----------
     unsafe {
         esp_alloc::HEAP.add_region(esp_alloc::HeapRegion::new(
             (&raw mut HEAP2_MEM).cast(),
@@ -758,281 +958,36 @@ fn main() -> ! {
         HEAP_BYTES + HEAP2_BYTES + HEAP3_BYTES
     );
 
-    let mut cpu_control = CpuControl::new(p.CPU_CTRL);
-    let result = (|| -> Result<_, String> {
-        if PROBE {
-            return run_probes(p.I2C0, p.GPIO7, p.GPIO8);
-        }
-        // ---- Ring encoder ---------------------------------------------------------------------
-        let t = Instant::now();
-        let encoder = RingEncoder::new(WIDTH as usize, HEIGHT as usize, RING_BIN, ring_geometry(), SLICE_ROWS / RING_BIN)?;
-        log::info!(
-            "ring encoder: {:?}, bin {RING_BIN}: {} output rows, {} pixels, output slices of {} rows ({} pixels max), \
-             {} B of heap (free now {} B), set up in {} ms",
-            encoder.geometry(),
-            encoder.rows().len(),
-            encoder.pixels(),
-            encoder.out_slice_rows(),
-            encoder.out_capacity(),
-            encoder.memory(),
-            esp_alloc::HEAP.free(),
-            t.elapsed().as_millis()
-        );
+    let timg0 = TimerGroup::new(p.TIMG0);
+    esp_rtos::start(timg0.timer0, p.FROM_CPU_INTR0);
 
-        // ---- MIPI PHY power -------------------------------------------------------------------
-        let (dref, mul) = camera::ldo_enable(MIPI_PHY_LDO_MV);
-        log::info!("MIPI PHY LDO on, {MIPI_PHY_LDO_MV} mV (dref {dref}, mul {mul})");
+    // ---- The camera core ------------------------------------------------------------------------
+    let hw = CameraHw { i2c: p.I2C0, sda: p.GPIO7, scl: p.GPIO8 };
+    let stack = unsafe { &mut *(&raw mut CAMERA_CORE_STACK) };
+    esp_rtos::start_second_core(p.CPU_CTRL, p.FROM_CPU_INTR1, stack, move || {
+        enable_pie();
+        static EXECUTOR: StaticCell<Executor> = StaticCell::new();
+        EXECUTOR.init(Executor::new()).run(|spawner| {
+            spawner.spawn(camera_task(hw).expect("camera task"));
+        });
+    });
 
-        // ---- SCCB and sensor ------------------------------------------------------------------
-        let i2c = I2c::new(p.I2C0, I2cConfig::default().with_frequency(Rate::from_khz(SCCB_FREQ_KHZ)))
-            .map_err(|e| alloc::format!("I2C: {e:?}"))?
-            .with_sda(p.GPIO7)
-            .with_scl(p.GPIO8);
-        let mut sensor = Sensor::detect(i2c, &SCCB_CANDIDATE_ADDRS)?;
-        log::info!("OV9281 found at 0x{:02x}", sensor.addr);
-
-        // Full-resolution table (it ends by starting the stream), then our timing in standby.
-        sensor.set_mode_full(WIDTH as u16, X_SHIFT)?;
-        sensor.write(sensor::REG_MODE_SELECT, 0)?;
-        sensor.write16(sensor::REG_HTS, HTS)?;
-        sensor.write16(sensor::REG_VTS, VTS)?;
-        let line_us = line_ns() as f32 / 1000.0;
-        let exposure = ((EXPOSURE_US as f32 / line_us) as u32).min(VTS as u32 - MAX_EXPOSURE_MARGIN);
-        sensor.set_exposure_lines(exposure)?;
-        sensor.write(sensor::REG_GAIN, GAIN)?;
-
-        let frame_us = line_us * VTS as f32;
-        log::info!(
-            "{WIDTH}x{HEIGHT} full resolution (crop shift {X_SHIFT}), HTS {HTS} VTS {VTS}: line {line_us:.2} us, \
-             frame {:.3} ms ({:.1} fps), exposure {exposure} lines ({:.2} ms), gain 0x{GAIN:02x}, ISP clock {} MHz",
-            frame_us / 1000.0,
-            1e6 / frame_us,
-            line_us * exposure as f32 / 1000.0,
-            240 / (ISP_DIV + 1)
-        );
-        log::info!(
-            "{SLICES} slices of {SLICE_ROWS} rows ({SLICE_BYTES} B, {SLICE_BURSTS} bursts, {:.0} us of readout each) \
-             in {SLOTS} slots: each must be processed within {} slice periods ({:.0} us) of becoming ready",
-            SLICE_ROWS as f32 * line_us,
-            SLOTS - 1,
-            (SLOTS - 1) as f32 * SLICE_ROWS as f32 * line_us
-        );
-
-        if SWEEP {
-            sweep(&mut sensor)?;
-            return Ok((None, sensor));
-        }
-
-        // ---- Processing on core 1 -------------------------------------------------------------
-        let encoder = SendCell(encoder);
-        let guard = cpu_control
-            .start_app_core(unsafe { &mut *(&raw mut APP_CORE_STACK) }, move || {
-                let encoder = encoder;
-                processing_core(encoder.0)
-            })
-            .map_err(|e| alloc::format!("cannot start core 1: {e:?}"))?;
-        let t = Instant::now();
-        while !PROCESSING_READY.load(SeqCst) {
-            if t.elapsed() > Duration::from_secs(10) {
-                return Err("core 1 did not get ready".into());
-            }
-            idle_us(50);
-        }
-
-        // ---- CSI receiver + ISP bypass, DMA slice ring ---------------------------------------
-        start_receiver()?;
-        interrupt::bind_handler(Interrupt::DMA, on_dma);
-        interrupt::bind_handler(Interrupt::CSI, on_csi_error);
-
-        // ---- Stream ---------------------------------------------------------------------------
-        camera::csi_start();
-        sensor.stream(true)?;
-        Ok((Some(guard), sensor))
-    })();
-
-    match result {
-        // The guard keeps core 1 running (dropping it would park the core), the sensor its bus.
-        Ok((Some(_guard), sensor)) => report_loop(sensor),
-        Ok((None, _)) => loop {
-            core::hint::spin_loop();
-        },
-        Err(e) => {
-            log::error!("camera failed: {e}\n{}", esp_alloc::HEAP.stats());
-            loop {
-                core::hint::spin_loop();
-            }
-        }
+    while !STREAMING.load(SeqCst) {
+        Timer::after(EDuration::from_millis(10)).await;
     }
+    report_loop().await;
 }
 
-/// The receive path set up for the slice ring (`csi_init` resets everything it touches).
-fn start_receiver() -> Result<(), String> {
-    let csi = camera::CsiConfig {
-        width: WIDTH,
-        height: HEIGHT,
-        lanes: sensor::LANES,
-        lane_mbps: sensor::LANE_MBPS,
-        line_sync: false,
-        burst_words: BURST_WORDS,
-        block_bursts: SLICE_BURSTS,
-        isp_div: ISP_DIV,
-    };
-    camera::csi_init(&csi)?;
-    let slots: [*mut u8; SLOTS] = core::array::from_fn(slot_buf);
-    camera::dma_ring(&slots, SLICE_BYTES, BURST_WORDS);
-    Ok(())
-}
-
-/// Sensor limits at full resolution: for each (HTS, VTS), the measured frame rate (from the slice
-/// count) against the nominal one, and the CSI errors. Core 1 is not started.
-fn sweep(sensor: &mut Sensor) -> Result<(), String> {
-    interrupt::bind_handler(Interrupt::DMA, on_dma);
-    interrupt::bind_handler(Interrupt::CSI, on_csi_error);
-    log::info!("SWEEP: {WIDTH}x{HEIGHT}, exposure {EXPOSURE_US} us (or VTS - 10 lines), {SWEEP_MS} ms per setting");
-    let mut started = false; // the DMA and bridge registers fault until csi_init enables them
-    for &hts in SWEEP_HTS {
-        let mut line = String::new();
-        for &vts in SWEEP_VTS {
-            sensor.stream(false)?;
-            if started {
-                camera::csi_stop();
-            }
-            started = true;
-            idle_us(5000);
-            sensor.write16(sensor::REG_HTS, hts)?;
-            sensor.write16(sensor::REG_VTS, vts)?;
-            let line_us = 2.0 * hts as f32 / 160.0;
-            sensor.set_exposure_lines(((EXPOSURE_US as f32 / line_us) as u32).min(vts as u32 - MAX_EXPOSURE_MARGIN))?;
-            start_receiver()?;
-            READY.store(0, SeqCst);
-            CSI_ERRORS.store(0, SeqCst);
-            CSI_ERROR_FLAGS.store(0, SeqCst);
-            camera::csi_start();
-            sensor.stream(true)?;
-            let t0 = Instant::now();
-            idle_us(50_000); // first frame
-            let r0 = READY.load(SeqCst);
-            let t1 = Instant::now();
-            sleep_until(t1 + Duration::from_millis(SWEEP_MS));
-            let (r1, dt) = (READY.load(SeqCst), (Instant::now() - t1).as_micros() as f32);
-            let _ = t0;
-            let fps = r1.wrapping_sub(r0) as f32 / S as f32 * 1e6 / dt;
-            let nominal = 1e6 / (line_us * vts as f32);
-            let (errors, flags) = (CSI_ERRORS.load(SeqCst), CSI_ERROR_FLAGS.load(SeqCst));
-            let ok = errors == 0 && (fps - nominal).abs() < 0.02 * nominal;
-            log::info!(
-                "SWEEP HTS {hts} ({line_us:.2} us) VTS {vts}: {fps:6.1} fps (nominal {nominal:6.1}), CSI errors {errors} (0x{flags:x}) {}",
-                if ok { "OK" } else { "BAD" }
-            );
-            line += &alloc::format!(" {vts}:{}", if ok { "ok" } else { "--" });
-        }
-        log::info!("SWEEP summary HTS {hts}:{line}");
-    }
-    sensor.stream(false)?;
-    camera::csi_stop();
-    log::info!("SWEEP done");
-    Ok(())
-}
-
-/// The DMA probes of `probe.rs`, in the 640x400 binned mode (one frame = 256000 B, which fits in
-/// the slot memory whatever the bridge does).
-fn run_probes<'d>(
-    i2c0: esp_hal::peripherals::I2C0<'d>,
-    sda: esp_hal::peripherals::GPIO7<'d>,
-    scl: esp_hal::peripherals::GPIO8<'d>,
-) -> Result<(Option<esp_hal::system::AppCoreGuard<'d>>, Sensor<'d>), String> {
-    const BYTES: usize = 640 * 400;
-    const _: () = assert!(SLOTS * SLICE_BYTES >= BYTES);
-    camera::ldo_enable(MIPI_PHY_LDO_MV);
-    let i2c = I2c::new(i2c0, I2cConfig::default().with_frequency(Rate::from_khz(SCCB_FREQ_KHZ)))
-        .map_err(|e| alloc::format!("I2C: {e:?}"))?
-        .with_sda(sda)
-        .with_scl(scl);
-    let mut sensor = Sensor::detect(i2c, &SCCB_CANDIDATE_ADDRS)?;
-    sensor.set_mode_640x400()?;
-    sensor.write(sensor::REG_MODE_SELECT, 0)?;
-    sensor.write16(sensor::REG_HTS, 728)?;
-    sensor.write16(sensor::REG_VTS, 471)?;
-    sensor.set_exposure_lines(200)?;
-    let cfg = |burst_words, block_bursts| camera::CsiConfig {
-        width: 640,
-        height: 400,
-        lanes: sensor::LANES,
-        lane_mbps: sensor::LANE_MBPS,
-        line_sync: false,
-        burst_words,
-        block_bursts,
-        isp_div: 2,
-    };
-    let buf = slot_buf(0);
-    for (burst, block) in [(512, 8191), (512, 10), (64, 100)] {
-        probe::single_block(&mut sensor, &cfg(burst, block), buf, BYTES)?;
-    }
-    probe::ring(&mut sensor, &cfg(64, 100), buf, 4, 51200)?;
-    log::info!("PROBE done");
-    Ok((None, sensor))
-}
-
-/// Burn `us` microseconds without touching memory or peripherals, only the cycle counter CSR.
-#[inline(never)]
-fn idle_us(us: u32) {
-    let cycles = || {
-        let c: u32;
-        unsafe { core::arch::asm!("csrr {0}, mcycle", out(reg) c) };
-        c
-    };
-    let n = us * esp_hal::clock::cpu_clock().as_mhz();
-    let c0 = cycles();
-    while cycles().wrapping_sub(c0) < n {}
-}
-
-fn sleep_until(t: Instant) {
-    while Instant::now() < t {
-        idle_us(50);
-    }
-}
-
-/// Stall watchdog: if no slice arrived for `STALL_US`, restart the receive path (sensor stopped
-/// meanwhile) and renumber the slices from a frame start in slot 0.
-fn watchdog(sensor: &mut Sensor, last: &mut (u32, Instant)) {
-    let r = READY.load(SeqCst);
-    if r != last.0 {
-        *last = (r, Instant::now());
-        return;
-    }
-    if last.1.elapsed() < Duration::from_micros(STALL_US) {
-        return;
-    }
-    let _ = sensor.stream(false);
-    camera::csi_stop();
-    idle_us(2000);
-    if start_receiver().is_ok() {
-        // The DMA is stopped: no interrupt can update READY now.
-        let restart_at = r.wrapping_add(1).next_multiple_of(RESTART_ALIGN);
-        JUMPED.fetch_add(restart_at.wrapping_sub(r), SeqCst);
-        READY.store(restart_at, SeqCst);
-        camera::csi_start();
-    }
-    let _ = sensor.stream(true);
-    RESTARTS.fetch_add(1, SeqCst);
-    *last = (READY.load(SeqCst), Instant::now());
-}
-
-/// Once a second: frame rate, processing results, pipeline health and latency; in between, the
-/// stall watchdog every 5 ms.
-#[inline(never)]
-fn report_loop(mut sensor: Sensor) -> ! {
-    let mut last = (READY.load(SeqCst), Instant::now());
+/// Once a second: frame rate, processing results, pipeline health and latency.
+async fn report_loop() -> ! {
     let mut reports = 0u32;
     let (mut total_incomplete, mut total_skipped, mut total_torn) = (0, 0, 0);
     let mut window_start = Instant::now();
     let mut window_slices = READY.load(SeqCst);
     let mut window_jumped = JUMPED.load(SeqCst);
+    let mut ticker = Ticker::every(REPORT_EVERY);
     loop {
-        while Instant::now() < window_start + REPORT_EVERY {
-            idle_us(5000);
-            watchdog(&mut sensor, &mut last);
-        }
+        ticker.next().await;
         let now = Instant::now();
         let (slices, jumped) = (READY.load(SeqCst), JUMPED.load(SeqCst));
         let elapsed_us = (now - window_start).as_micros() as f32;
@@ -1043,6 +998,7 @@ fn report_loop(mut sensor: Sensor) -> ! {
         let skipped = SKIPPED.swap(0, SeqCst);
         let torn = TORN.swap(0, SeqCst);
         let lag_max = LAG_MAX.swap(0, SeqCst);
+        let wakes = WAKES.swap(0, SeqCst);
         let latency_n = LATENCY_N.swap(0, SeqCst).max(1);
         let latency_avg = LATENCY_SUM.swap(0, SeqCst) / latency_n;
         let frame_latency_avg = FRAME_LATENCY_SUM.swap(0, SeqCst) / FRAME_LATENCY_N.swap(0, SeqCst).max(1);
@@ -1065,8 +1021,9 @@ fn report_loop(mut sensor: Sensor) -> ! {
              slices skipped {skipped} ({total_skipped}), torn {torn} ({total_torn}), lag max {lag_max} | \
              latency us: wake max {wake_max}, slice avg {latency_avg} max {latency_max}, \
              frame avg {frame_latency_avg} max {frame_latency_max} | \
-             load {busy:.1}% ({busy_per_slice} us/slice, max {busy_max}) | ring {encode_us} us/frame, gray {gray_lo}..{gray_hi} | \
-             CSI errors {csi_errors} (0x{csi_flags:x}), DMA errors {dma_errors} (0x{dma_flags:x}), late {dma_multi}, restarts {}",
+             load {busy:.1}% ({busy_per_slice} us/slice, max {busy_max}), waits {wakes} | ring {encode_us} us/frame, \
+             gray {gray_lo}..{gray_hi} | CSI errors {csi_errors} (0x{csi_flags:x}), DMA errors {dma_errors} \
+             (0x{dma_flags:x}), late {dma_multi}, restarts {}",
             RESTARTS.load(SeqCst)
         );
         if DEBUG_DMA {
@@ -1085,8 +1042,7 @@ fn report_loop(mut sensor: Sensor) -> ! {
 
         reports += 1;
         if TEST_STALL_AT_REPORT == Some(reports) {
-            log::warn!("TEST: stopping the receiver (the watchdog must restart it)");
-            camera::csi_stop();
+            STOP_RECEIVER.store(true, SeqCst);
         }
         if reports % PREVIEW_EVERY_REPORTS == 0 {
             let _ = PREVIEW_STATE.compare_exchange(PREVIEW_IDLE, PREVIEW_WANTED, SeqCst, SeqCst);

@@ -83,3 +83,72 @@ Consequences for the pipeline: the camera core can run one Embassy task woken by
 interrupt; 9 us per wake is ~25 slices x 9 us = 0.23 ms per frame (to be measured with the real
 work, and reduced by handling every ready slice per wake). Only that one task may use PIE on core
 1 (esp-rtos does not save the q registers; nothing else touches them there).
+
+## 3. Binned slice pipeline in Embassy (`src/main.rs`)
+
+The no-hardware-binning pipeline moved to Embassy and to the binned sensor mode:
+- core 1 runs one Embassy task (`camera_task`). It sets up the sensor, the CSI receiver and the
+  DMA slice ring, then awaits slices. The DMA interrupt is bound on core 1, so it is also routed
+  there; it publishes `READY` and wakes `SLICE_WAKER`. When it wakes, the task processes every
+  slice that is ready. If nothing arrives for 50 ms (`STALL_US`), the task itself restarts the
+  receiver: the core-0 watchdog loop is gone.
+- core 0 (`#[esp_rtos::main]`) only reports: a 1 s `Ticker`, plus the preview hand-off every 10 s.
+- encoder: still the no-hardware-binning ring encoder (the rectangle encoder is step 4), on
+  16-row slices (16 ring slots of 7 KB).
+
+**Binned mode with both crops** (`Sensor::set_mode_binned(w, h, x_shift, y_shift)`), on the
+648x408 binned image, with the 640x400 table at offset (4,4):
+- The output offset registers count binned pixels: a shift of 32 moved the preview by 32 px.
+- The horizontal crop only crops the output: line time does not change.
+- The vertical crop must also shrink the sensor's array window (0x3802..0x3807, plus a 4-row
+  border). With an output-only crop, the sensor still reads all 408 rows, and VTS cannot go
+  below ~430 whatever the output height.
+- With the window cropped, a 208-row window streams at the same rates at y shifts -96, 0 and
+  +96. A 208-row window is 97° of vertical field of view at 2.14 px/deg. The preview of the
+  centred 208-row window matches rows 96..304 of the 400-row image.
+
+Sensor limits, from the `SWEEP` switch with HTS 728 (= 9.10 us per line; HTS 700 never streams):
+
+| window | VTS (blanking lines) | result |
+|---|---|---|
+| 448x400 | 410, 420 (+10, +20) | no stream, CSI errors |
+| 448x400 | 430 (+30) | 254.8 fps |
+| 448x400 | 471 (+71) | 232.9 fps |
+| 448x208 | 218, 228 (+10, +20) | no stream, CSI errors |
+| 448x208 | 238 (+30) | 458.9 fps |
+| 448x208 | 258 (+50) | 423.8 fps |
+| 448x208 | 279 (+71) | 391.8 fps |
+
+So the sensor needs at least ~30 lines of blanking, at any height.
+
+**Processing limits** (core 1, 448-wide window, existing encoder):
+
+| window, VTS | fps | load | dropped frames | notes |
+|---|---|---|---|---|
+| 448x400, 471 | 232.7 | >100% | every other frame torn | encoder 4.8 ms/frame (27 cycles/px); with a preview requested, processing fell to 0 fps |
+| 448x400, 650 | 169 | 88% | 0 | lag max 10-13 of 15 slices |
+| 448x400, 700 (**default**) | 156.7 | 82% | 0 | lag max 10; preview at report 10 costs ~1 ms of latency, no drops |
+| 448x208, 279 | 391.9 | 95% | 0 | lag max 4; frame latency 0.61 ms |
+
+The processing work per frame is:
+- encoder: profile bin 427 us, high-pass 1164 us, encode 3171 us;
+- cache invalidation: 44 us;
+- histogram: 154 us.
+
+At 157 fps:
+- slices take 208 us on average (384 us at most);
+- the time from the last pixel in memory to the processed frame is 1.85 ms on average;
+- a slice waits at most ~1.8 ms from ready to processing start. Most of that is queueing behind
+  earlier slices (lag max 10): the slice ring absorbs the heavy rows at the top of the image.
+
+Stall watchdog (`TEST_STALL_AT_REPORT`): the receiver was stopped once. The camera task
+restarted it after 50 ms, losing 1 frame, and the next second was back to 157 fps.
+
+Choices and open points:
+- **Minisumo default: 448x400 at VTS 700, 157 fps.** That leaves ~18% of core 1 for edge
+  detection; the rectangle encoder of step 4 (fewer pixels) should leave more.
+- The 208-row line-follower window reaches 392 fps, but at 95% load. That load must come down,
+  with fewer pixels (rectangles), a cheaper encoder or a lower rate, before edge detection fits.
+- **Known weakness:** when processing is overloaded, extra work per frame (the preview copy)
+  stops every frame from completing. A real overload policy (skip whole frames on purpose) comes
+  with the capture modes of step 5.

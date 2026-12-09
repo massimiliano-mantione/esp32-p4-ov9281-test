@@ -1,9 +1,23 @@
 # binned-rects: OV9281 binned, racing the beam, rectangle outputs, PSRAM slots, Embassy (P4 rev v1.3)
 
 Merge of `../plain-esp32-hal` (2x2 sensor binning) and `../no-hardware-binning` (DMA slice ring),
-being built step by step (plan and results in README.md: read it first). Steps 1-2 (spikes) are
-done; `src/main.rs` and its modules are STILL the unchanged no-hardware-binning copy (described
-below) until step 3 replaces them.
+being built step by step (plan and results in README.md: read it first). Steps 1-3 are done
+(spikes, binned slice pipeline in Embassy); next: step 4, the rectangle encoder.
+
+## Program structure (step 3)
+- Core 0 `#[esp_rtos::main]`: clocks (MPLL 400), heaps, `esp_rtos::start`, starts core 1
+  (`start_second_core`: PIE on, Embassy executor, `camera_task`), waits for `STREAMING`, then
+  `report_loop` (1 s Ticker, preview every 10 s via `PREVIEW_STATE`). No watchdog loop here.
+- Core 1 `camera_task` -> `camera_main`: encoder self-test + benchmark, LDO, sensor, binds
+  `on_dma`/`on_csi_error` (bound on core 1 = routed to core 1), `configure_sensor` +
+  `start_receiver` + stream, then the slice loop: `wait_ready` (SLICE_WAKER, 50 ms timeout ->
+  `restart_receiver`, READY renumbered to a multiple of `RESTART_ALIGN`). Slice n -> ring slot
+  n % SLOTS, frame n / slices_per_frame.
+- `sensor.rs`: `set_mode_binned(w, h, x_shift, y_shift)` on the 648x408 binned image (offsets in
+  binned px); the vertical crop also shrinks the array window (needed to raise the frame rate).
+- Config consts at the top of main.rs: WIDTH/HEIGHT/X_SHIFT/Y_SHIFT, HTS 728, VTS (default 700 =
+  157 fps minisumo), SLICE_ROWS 16, SLOTS 16, switches `SWEEP`, `TEST_STALL_AT_REPORT`.
+- Minimum blanking: ~30 lines (VTS >= height + 30) at any height; HTS < 728 never streams.
 
 ## Spikes (separate binaries: `scratchpad/run.sh <bin> <log> [seconds]`)
 - `spike_psram`: esp-hal PSRAM driver on rev v1.3 (needs `mpll_clk: Some(MpllClkConfig::_400)` and
@@ -23,7 +37,8 @@ below) until step 3 replaces them.
 
 ---
 
-(Below: the no-hardware-binning CLAUDE.md, still valid for the copied main.rs.)
+(Below: the no-hardware-binning CLAUDE.md. Its program structure is superseded by the section
+above; camera.rs/ring.rs notes and the traps still apply. probe.rs was removed.)
 
 # OV9281 full resolution "racing the beam" (ESP32-P4 rev v1.3, bare metal, esp-hal)
 
