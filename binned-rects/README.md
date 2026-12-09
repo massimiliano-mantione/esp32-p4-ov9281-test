@@ -17,7 +17,8 @@ Goals (agreed plan):
 
 Steps: 1. PSRAM spike, 2. Embassy two-core spike, 3. binned slice pipeline in Embassy,
 4. rectangle encoder, 5. slot pool and capture modes, 6. results channel + edge-detection
-placeholder, 7. USB dump of slots to the host (ota-test protocol integration later).
+placeholder, 7. USB dump of slots to the host, host decoder, noise analysis (ota-test protocol
+integration later).
 
 ## 1. PSRAM on rev v1.3 (`src/bin/spike_psram.rs`)
 
@@ -342,7 +343,9 @@ Result: PASSED.
 - The stall is specific to core 0's PSRAM cache misses, not to cache thrashing in general.
 - **Rule:** core 0 reads slots in bursts of at most 64 KB with a pause in between
   (`PSRAM_BURST`, `PSRAM_PAUSE`), or by DMA. The test's own header scan and noise analysis do
-  this.
+  this. **Corrected in step 7:** throttling is not enough. Reads at only ~300 KB/s still tear
+  about one frame every 3 s, which the 3 s stress window was too short to show. Bulk reads must
+  go by DMA (`dump::dma_read`).
 - The one torn frame left in the test came from an unthrottled read: the sparse preview of a
   saved slot.
 - A USB dump (step 7) needs far less than 5 MB/s.
@@ -398,3 +401,83 @@ results per second (up to 61 during the capture test), with hand-off delays up t
 - **Budget:** the minisumo at 137 fps keeps 13–15% of core 1 idle, with 0.12–0.30 ms of slot
   copies per saved frame on top. A real edge detector must stay close to the placeholder's cost,
   or the frame rate must come down (157 fps was already 86% load without edges).
+
+## 7. USB dump of slots, host decoder, noise analysis (`src/dump.rs`, `tools/slots.py`)
+
+**Scene:** the camera sat on a desk looking at a monitor (70° lens): text, a bright lamp, the
+screen bezel. That is nothing like the robot's floor, but none of the checks below depend on the
+scene. The photon-transfer analysis uses only flat pixels, so scene edges cannot inflate it.
+
+**Link:** the console is UART0 through the board's CH343, at 115200 baud from the bootloader.
+That is ~11 KB/s: 16 s per raw frame.
+- At start-up the app reprograms UART0 to **4 Mbaud** (`CONSOLE_BAUD`), using esp-hal's `UartTx`
+  and then forgetting it. Printing still goes through the ROM, and the bootloader's lines are
+  lost.
+- `scratchpad/run.sh` monitors at that rate (`espflash --monitor-baud`).
+- Measured: **292 KB/s of slot data** (390 KB/s of base64 on the wire, the line's limit): 0.6 s
+  per raw frame, 1.0 s per raw + processed frame.
+
+**Format:** text lines between the log lines. Each slot is a `#S` line, then `#D` lines (≤ 768
+bytes of a section each: header, raw, processed), then `#E`. The data is base64 with `.` for
+`x`, because espflash's monitor rewrites `0x…` addresses. Each line carries a CRC-32, and the
+whole slot carries one at the end. `DUMP_TEST` captures 16 raw frames, then 3 raw + processed
+frames, and dumps each capture.
+
+**Reading slots without disturbing the camera core:** the first version read the slot through
+the cache at the console's pace (~300 KB/s, in 768-byte bursts).
+
+| core 0 during the dump | torn frames on the camera core |
+|---|---|
+| no dump (baseline) | 0 in 17 s |
+| CPU reads of the slots + printing | 4 in 14 s |
+| CPU reads of the slots, no printing | 5 in 14 s |
+| no reads (encoding zeros), with printing pace and the same cache invalidations | 0 in 14 s |
+| **DMA reads (DW-GDMA channel 2) into a 12 KB internal buffer** + printing | **0 in 45 s** |
+
+- Even sparse PSRAM reads through the cache by core 0 tear frames. The step-5 rule ("throttle
+  to 64 KB per 10 ms") was too weak.
+- Channel 2 is configured anew for every block (`camera::m2m2_*`), because `csi_init` resets the
+  whole controller. A read in flight during a receiver restart times out and is retried.
+
+**Host tool:**
+
+```
+scratchpad/run.sh binned-rects step7-f 48
+tools/slots.py extract scratchpad/step7-f.log scratchpad/dump7f   # -> c<capture>_<index>.npz
+tools/slots.py analyze scratchpad/dump7f                          # -> report.md, PNGs
+```
+
+`analyze` writes:
+- the first frame of each capture as PNGs: raw, mean and σ maps, and gray/dx/dy mosaics of the
+  rectangles at window scale;
+- a capture check: consecutive frames, follows flags, frame periods;
+- an independent **numpy port of the encoder reference**, compared pixel by pixel with each saved
+  processed frame;
+- the noise analysis below.
+
+**Results** (run step7-f; 0 bad lines, 19 of 19 slots complete):
+- **Reference check:** 3 × 64,704 processed pixels, **0 differ**. A host implementation now agrees
+  with the PIE encoder, on top of the board's own scalar reference (step 5).
+- **Captures:** 16 + 3 consecutive frames, follows flags consistent, periods 7,291–7,293 µs.
+- **Noise** (binned 448x400, exposure 199 lines = 1.82 ms, analog gain 0x80 = 8x; 16 frames):
+
+| measure | value |
+|---|---|
+| frame-mean fluctuation (screen flicker, global gain) | 0.04–0.08 DN: negligible at this exposure |
+| temporal σ, flat pixels (45% of the window) | 2.57 DN |
+| temporal σ on scene edges (≥ 6 DN/px) | 4.4–5.4 DN: sub-pixel motion (desk, screen), not sensor noise |
+| photon transfer, flat pixels, means 29–148 DN | variance = −1.0 + 0.138 × mean: **0.138 DN per electron (7.2 e⁻/DN)**, zero at 7.5 DN (≈ black level) |
+| row noise (std of per-frame row means) | 0.165 DN, white-noise expectation 0.155: no row noise |
+| column noise | 0.159 DN vs 0.164 (another run: 0.34 vs 0.17, an unstable component) |
+| encoder derivatives, bin 1 | σ ≈ 118–120 filter units: q ≈ 1 / 3 / 5 at 1 / 2 / 3 σ |
+| encoder derivatives, bin 2 | σ ≈ 55 filter units: q ≈ 0 / 1 / 2 |
+
+- The derivative noise is ~3x what the companding was designed for (the code assumed ~40). The
+  fine step of 64 is ~0.5 σ at bin 1, so the lowest levels of q mostly encode noise.
+- Placeholder threshold |q(dx)| + |q(dy)| ≥ 8, with noise alone (simulated from the measured σ):
+  0.24% of pixels at bin 1 (~150 per minisumo frame), none at bin 2. At bin 2 a threshold of 4
+  would still be clean (0.06%).
+- **Decision for later:** the companding (knee 1024, fine 64) should become coarser at bin 1, or
+  the gain lower, or bin 1 accepted as noisier. These numbers say how much.
+- Not measured: fixed-pattern noise (needs a flat target) and a dark frame (needs the lens
+  covered).

@@ -799,3 +799,72 @@ pub fn m2m_take_status() -> u32 {
     wr(CH1_INTCLEAR0, st);
     st
 }
+
+// ---------------------------------------------------------------------------------------------
+// DW-GDMA channel 2: core 0's reads of the PSRAM slots into internal RAM (one block at a time).
+// Core 0 reading PSRAM through the cache tears camera-core frames even at ~300 KB/s; a DMA
+// read does not go through the cache. Configured at each start: `csi_init` (on the camera core)
+// resets the controller, which then loses a read in flight (`m2m2_wait` times out: retry).
+// ---------------------------------------------------------------------------------------------
+
+const CH2: usize = DMAC + 0x300;
+const CH2_CFG0: usize = CH2 + 0x20;
+const CH2_CFG1: usize = CH2 + 0x24;
+const CH2_LLP0: usize = CH2 + 0x28;
+const CH2_INTSTATUS_ENABLE0: usize = CH2 + 0x80;
+const CH2_INTSTATUS0: usize = CH2 + 0x88;
+const CH2_INTSIGNAL_ENABLE0: usize = CH2 + 0x90;
+const CH2_INTCLEAR0: usize = CH2 + 0x98;
+
+static mut M2M2_LLI: Lli = Lli {
+    sar: [0; 2],
+    dar: [0; 2],
+    block_ts: 0,
+    _r0: 0,
+    llp: [0; 2],
+    ctl: [0; 2],
+    sstat: 0,
+    dstat: 0,
+    status: [0; 2],
+    _r1: [0; 2],
+};
+
+/// Start copying `len` bytes (a multiple of 8, 8-byte aligned) from `src` to `dst` (internal
+/// RAM) on channel 2, which must be idle. The caller invalidates `dst` (L1) when it is done.
+pub fn m2m2_start(src: *const u8, dst: *mut u8, len: usize) {
+    wr(DMAC_CHEN0, 0x400); // channel 2 disabled (write-enable bit 10)
+    wr(CH2_CFG0, 0b1111);
+    wr(CH2_CFG1, (1 << 3) | (1 << 4) | (4 << 23) | (4 << 27));
+    wr(CH2_INTSTATUS_ENABLE0, 0x003f_7fe3);
+    wr(CH2_INTSIGNAL_ENABLE0, 0);
+    let item = Lli {
+        sar: [src as u32, 0],
+        dar: [dst as u32, 0],
+        block_ts: (len / 8 - 1) as u32,
+        _r0: 0,
+        llp: [0, 0],
+        ctl: [M2M_CTL0, CTL1 | CTL1_LLI_VALID | CTL1_LLI_LAST],
+        sstat: 0,
+        dstat: 0,
+        status: [0; 2],
+        _r1: [0; 2],
+    };
+    let nc = ((&raw mut M2M2_LLI) as usize + NON_CACHE_OFFSET) as *mut Lli;
+    unsafe { ptr::write_volatile(nc, item) };
+    wr(CH2_INTCLEAR0, u32::MAX);
+    wr(CH2_LLP0, (&raw const M2M2_LLI) as u32 | 1);
+    wr(CH2_LLP0 + 4, 0);
+    wr(DMAC_CHEN0, 0x404);
+}
+
+/// True while channel 2 runs.
+pub fn m2m2_busy() -> bool {
+    rd(DMAC_CHEN0) & 4 != 0
+}
+
+/// Channel 2's interrupt status (the error bits: 0x003f_7fe0), cleared.
+pub fn m2m2_take_status() -> u32 {
+    let st = rd(CH2_INTSTATUS0);
+    wr(CH2_INTCLEAR0, st);
+    st
+}

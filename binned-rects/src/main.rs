@@ -34,6 +34,7 @@ extern crate alloc;
 mod camera;
 mod console;
 mod fmath;
+mod dump;
 mod rects;
 mod results;
 mod ring;
@@ -178,7 +179,15 @@ const COPY_POLL_US: u64 = 100;
 
 /// Run the capture test on core 0 (raw, processed, both with a reference check, recorder, pool
 /// limit), starting at this report.
-const CAPTURE_TEST: Option<u32> = Some(3);
+const CAPTURE_TEST: Option<u32> = None;
+/// Dump test (core 0), from this report on: raw frames and raw + processed frames captured, then
+/// dumped to the host over the console (`tools/slots.py` decodes them).
+const DUMP_TEST: Option<u32> = Some(3);
+const DUMP_RAW_FRAMES: u32 = 16;
+const DUMP_BOTH_FRAMES: u32 = 3;
+/// Console baud rate, set at start-up (the bootloader's 115200 is ~11 KB/s: 16 s per raw frame).
+/// `scratchpad/run.sh` monitors at this rate.
+const CONSOLE_BAUD: u32 = 4_000_000;
 /// After the capture test: measure how core 0's memory traffic slows the camera core.
 const STRESS_TEST: bool = false;
 /// Core 0 reading PSRAM at full speed (~120 MB/s) stalls the camera core (frames torn): read
@@ -1622,6 +1631,11 @@ fn clock_config_360() -> ClockConfig {
 async fn main(spawner: Spawner) {
     console::init_logger(log::LevelFilter::Info);
     let p = esp_hal::init(esp_hal::Config::default().with_cpu_clock(clock_config_360()));
+    // The console keeps printing through the ROM; esp-hal only reprograms UART0 (and its pin).
+    match esp_hal::uart::UartTx::new(p.UART0, esp_hal::uart::Config::default().with_baudrate(CONSOLE_BAUD)) {
+        Ok(tx) => core::mem::forget(tx.with_tx(p.GPIO37)),
+        Err(e) => log::error!("console at {CONSOLE_BAUD} baud: {e:?}"),
+    }
     log::info!(
         "ESP32-P4 rev {:?}, CPU {} MHz",
         esp_hal::efuse::chip_revision(),
@@ -1683,6 +1697,9 @@ async fn main(spawner: Spawner) {
     robot.spawn(robot_task().expect("robot task"));
     if let Some(at) = CAPTURE_TEST {
         spawner.spawn(capture_test(at).expect("capture test"));
+    }
+    if let Some(at) = DUMP_TEST {
+        spawner.spawn(dump_test(at).expect("dump test"));
     }
     report_loop().await;
 }
@@ -2095,6 +2112,35 @@ async fn capture_test(at_report: u32) {
     if STRESS_TEST {
         stress_test().await;
     }
+}
+
+/// Captures for the host: raw frames (noise analysis), raw + processed frames (the host runs the
+/// reference on the raw frame and compares), each dumped over the console.
+#[embassy_executor::task]
+async fn dump_test(at_report: u32) {
+    Timer::after(EDuration::from_secs(at_report as u64)).await;
+    log::info!("DUMP TEST: console at {CONSOLE_BAUD} baud");
+    let mut all_ok = true;
+    for (kind, frames) in [(KIND_RAW, DUMP_RAW_FRAMES), (KIND_RAW | KIND_PROCESSED, DUMP_BOTH_FRAMES)] {
+        let done = run_capture(Command::Capture { kind, frames }, None).await;
+        let (found, ok) = capture_slots(&done, frames).await;
+        all_ok &= ok;
+        let (t, bytes) = (Instant::now(), dump::BYTES.load(SeqCst));
+        for f in &found {
+            dump::dump_slot(f.slot).await;
+        }
+        let (ms, bytes) = (t.elapsed().as_millis().max(1), dump::BYTES.load(SeqCst) - bytes);
+        log::info!(
+            "dumped capture {}: {} slots, {} KB in {ms} ms ({} KB/s of data)",
+            done.capture,
+            found.len(),
+            bytes / 1024,
+            bytes as u64 / ms
+        );
+        release_all(&found);
+        Timer::after(EDuration::from_secs(1)).await;
+    }
+    log::info!("DUMP TEST {}", if all_ok { "DONE" } else { "FAILED" });
 }
 
 /// How much core 0's memory traffic slows the camera core (see `STRESS_TEST`), 3 s each:

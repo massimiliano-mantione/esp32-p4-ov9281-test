@@ -88,7 +88,8 @@ pub struct Companding {
 impl Default for Companding {
     /// Steps of 64 up to 1024 (16 levels), then of ~1365: 31 is reached at 21504. A clean
     /// white/black step gives |d| ~ 48 x the difference of the levels (~ 14000 for 150 levels),
-    /// a faint edge of 10 levels ~ 960; noise of the 5x5 filter ~ 40.
+    /// a faint edge of 10 levels ~ 960. Measured temporal noise of the filters (step 7, 2.6 DN of
+    /// pixel noise): ~120 at bin 1 (q ~ 2 per sigma), ~55 at bin 2 (q ~ 1).
     fn default() -> Self {
         Self { knee: 1024, fine: 64, coarse: 3 }
     }

@@ -1,11 +1,12 @@
 # binned-rects: OV9281 binned, racing the beam, rectangle outputs, PSRAM slots, Embassy (P4 rev v1.3)
 
 Merge of `../plain-esp32-hal` (2x2 sensor binning) and `../no-hardware-binning` (DMA slice ring),
-being built step by step (plan and results in README.md: read it first). Steps 1-6 are done
+being built step by step (plan and results in README.md: read it first). Steps 1-7 are done
 (spikes, binned slice pipeline in Embassy, rectangle encoder, PSRAM slot pool and capture modes,
-results channel + edge placeholder); next: step 7, USB dump of slots to the host.
+results channel + edge placeholder, USB dump + host decoder + noise analysis). Next steps are the
+user's call (ota-test protocol integration, real edge detection, companding retune).
 
-## Program structure (steps 4-6)
+## Program structure (steps 4-7)
 - Core 0 `#[esp_rtos::main]`: clocks (MPLL 400), heaps, `esp_rtos::start`, starts core 1
   (`start_second_core`: PIE on, Embassy executor, `camera_task`), waits for `STREAMING`, then
   `report_loop` (1 s Ticker, preview every 10 s via `PREVIEW_STATE`). No watchdog loop here.
@@ -39,6 +40,15 @@ results channel + edge placeholder); next: step 7, USB dump of slots to the host
 - Core 0 `robot_task` runs on an `InterruptExecutor<2>` (FROM_CPU_INTR2, priority 2): in the
   thread executor the report printing and the capture test made it miss results. It drives the
   line-follower `HEAD_SWEEP` via `MoveX` (applied on the next frame).
+- Console (step 7): UART0 (CH343) reprogrammed to `CONSOLE_BAUD` = 4 Mbaud at start-up (esp-hal
+  `UartTx`, forgotten; printing stays on the ROM). `scratchpad/run.sh` passes `--monitor-baud`
+  for binned-rects only (spikes stay at 115200). Bootloader lines are lost.
+- `dump.rs` (step 7): `dump_slot` prints `#S/#D/#E` lines (base64 with `.` for `x`, CRC-32 per
+  line and per slot), reading slots by DMA channel 2 (`dma_read`, `camera::m2m2_*`) 12 KB at a
+  time into a heap buffer. Core 0 `dump_test` (`DUMP_TEST`): 16 raw + 3 raw+processed frames.
+- `tools/slots.py`: `extract <log> <dir>` (npz per slot), `analyze <dir>` (PNGs, numpy port of
+  the encoder reference vs saved processed pixels, noise + photon transfer + derivative noise,
+  `report.md`). Needs numpy + Pillow. Give run.sh >= 45 s for a whole dump test.
 - `ring.rs`: only the lens/robot model now (`RingGeometry`, `Occluder`, `scan_row`).
 - `sensor.rs`: `set_mode_binned(w, h, x_shift, y_shift)` on the 648x408 binned image (offsets in
   binned px); the vertical crop also shrinks the array window (needed to raise the frame rate).
@@ -61,9 +71,13 @@ results channel + edge placeholder); next: step 7, USB dump of slots to the host
 - PIE scalar operands are x8..x15 only (a0-a5, s0, s1): `esp.movx.w.sar t0` does not assemble.
 - Scalar loops over encoder outputs cost ~28 cycles/px even cache-hot: per-pixel work on a whole
   frame must be PIE.
-- Core 0 streaming PSRAM through the cache (~120 MB/s) stalls the camera core (frames torn);
-  throttle core-0 slot reads (64 KB bursts + 10 ms pause) or use DMA. Internal-RAM traffic and
-  cache invalidations are harmless.
+- Core 0 reading PSRAM through the cache disturbs the camera core: streaming (~120 MB/s) stalls
+  it, and even ~300 KB/s in small bursts tears ~1 frame every 3 s (step 7). Bulk slot reads on
+  core 0 go by DMA channel 2 (`dump::dma_read`). The capture test's CPU reads (headers, noise,
+  reference check, slot preview) still tear the odd frame: test code only. Internal-RAM traffic
+  and cache invalidations are harmless.
+- A static buffer of 12 KB in .bss made the link fail ("Main stack is smaller than 8192 bytes"):
+  big core-0 buffers go on the heap.
 - Slot cache rules: data in slots is written by DMA, so readers invalidate L1+L2 (never write
   back over it); the camera core writes headers by CPU and writes them back (L1+L2); rect outputs
   are written back (L1) before the DMA reads them. `csi_init` resets the whole DW-GDMA (ch 1 too:
