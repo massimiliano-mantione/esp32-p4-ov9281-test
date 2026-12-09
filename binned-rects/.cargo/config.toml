@@ -1,0 +1,21 @@
+[build]
+target = "riscv32imafc-unknown-none-elf"
+
+[target.riscv32imafc-unknown-none-elf]
+# The ESP-IDF 2nd-stage bootloader built for rev < v3 (espflash's bundled one targets rev v3).
+runner = "espflash flash --monitor --bootloader bootloader/bootloader-p4-rev-less-v3.bin"
+rustflags = [
+  # ld/p4v1.x: esp-hal's linkall.x with the rev < v3 memory map.
+  "-C", "link-arg=-Tp4v1.x",
+  "-C", "force-frame-pointers",
+]
+
+[env]
+# The board's ESP32-P4 is a rev v1.3; esp-hal refuses revisions below v3.0 by default.
+ESP_HAL_CONFIG_MIN_CHIP_REVISION = "100"
+# The stack guard is a hardware data watchpoint; while one is armed the PIE's loads and stores
+# run ~1.4x slower (ring encoder 1.81 ms per frame instead of 1.26 ms).
+ESP_HAL_CONFIG_STACK_GUARD_MONITORING = "false"
+
+[unstable]
+build-std = ["core", "alloc"]
