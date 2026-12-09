@@ -206,12 +206,14 @@ pub struct FrameEdges {
     /// frame).
     pub budget: u32,
     left: u32,
+    /// The detector's output (kept: zeroing it per rectangle cost a ROM memset).
+    found: [Edge; MAX_PER_RECT],
 }
 
 impl FrameEdges {
     pub fn new(rects: &[Rect], params: EdgeParams, budget: u32) -> Self {
         let (w, h) = rects.iter().fold((8, 1), |(w, h), r| (w.max(r.w as usize), h.max(r.h as usize)));
-        Self { detector: EdgeDetector::new(w, h), params, tables: Tables::new(&[0; 16]), budget, left: budget }
+        Self { detector: EdgeDetector::new(w, h), params, tables: Tables::new(&[0; 16]), budget, left: budget, found: [Edge::default(); MAX_PER_RECT] }
     }
 
     /// Frame start, with the encoder's kernel parameters of this frame.
@@ -223,8 +225,8 @@ impl FrameEdges {
     /// Detect the segments of rectangle `i` (`r`, output `out`) into `result`.
     pub fn rect(&mut self, i: usize, r: &Rect, out: &[u16], result: &mut FrameResult) {
         let g = RectGeom { x: r.x, y: r.y, w: r.w, h: r.h, bin: r.bin };
-        let mut found = [Edge::default(); MAX_PER_RECT];
-        let s = self.detector.detect(&g, i as u8, out, &self.tables, &self.params, self.left, &mut found);
+        let found = &mut self.found;
+        let s = self.detector.detect(&g, i as u8, out, &self.tables, &self.params, self.left, found);
         self.left -= (s.edgels as u32).min(self.left);
         result.edgels += s.edgels as u32;
         let first = result.n_edges as usize;

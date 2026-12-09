@@ -454,8 +454,15 @@ fn cycles() -> u32 {
     0
 }
 
+/// Count the cycles and instructions of the phases in `PROFILE` (the counters cost ~7 atomic
+/// operations per rectangle).
+pub const PROFILE_PHASES: bool = false;
+
 fn profile(k: usize, since: u32) -> u32 {
     use core::sync::atomic::Ordering::Relaxed;
+    if !PROFILE_PHASES {
+        return since;
+    }
     let now = cycles();
     let i = instret();
     PROFILE[k].fetch_add(now.wrapping_sub(since), Relaxed);
@@ -551,16 +558,18 @@ pub struct EdgeDetector {
     /// Candidate map (16-byte aligned chunks).
     map: Vec<Align16>,
     mask: Vec<u16>,
-    /// Chain label per column of the previous / current row (index = column + 2), NONE where no
-    /// edgel; `written`: the columns set in the current row (cleared two rows later).
+    /// Chain label per column of the previous / current row (index = column + 2), tagged with
+    /// its row: `(tag_base + row + 2) << 8 | chain` (anything else is not an edgel of that row).
     prev: Vec<u16>,
     cur: Vec<u16>,
-    written_prev: Vec<u16>,
-    written_cur: Vec<u16>,
     /// The chains (`MAX_CHAINS`, fixed: no reallocation in the loop) and their union-find parents.
     chains: Vec<Chain>,
     parent: Vec<u16>,
     n_chains: usize,
+    /// Tags of the next rectangle's rows start after this one.
+    tag_base: u16,
+    /// `EdgeParams::link_cos` (bits) and its angle.
+    link: (u32, u8),
     /// The segments kept for the current rectangle, best first.
     best: Vec<(f32, Edge)>,
     pub use_pie: bool,
@@ -575,11 +584,11 @@ impl EdgeDetector {
             mask: vec![0; layout.n16 * max_h],
             prev: vec![NONE; max_w + 4],
             cur: vec![NONE; max_w + 4],
-            written_prev: Vec::with_capacity(max_w),
-            written_cur: Vec::with_capacity(max_w),
             chains: vec![Chain::default(); MAX_CHAINS],
             parent: vec![0; MAX_CHAINS],
             n_chains: 0,
+            tag_base: 0,
+            link: (u32::MAX, 0),
             best: Vec::with_capacity(MAX_PER_RECT + 1),
             use_pie: cfg!(target_arch = "riscv32"),
         }
@@ -588,7 +597,7 @@ impl EdgeDetector {
     pub fn memory(&self) -> usize {
         self.map.len() * 16
             + self.mask.len() * 2
-            + (self.prev.len() + self.cur.len() + self.written_prev.capacity() + self.written_cur.capacity()) * 2
+            + (self.prev.len() + self.cur.len()) * 2
             + MAX_CHAINS * (core::mem::size_of::<Chain>() + 2)
             + (MAX_PER_RECT + 1) * core::mem::size_of::<(f32, Edge)>()
     }
@@ -600,7 +609,10 @@ impl EdgeDetector {
     /// Steps 1 + 2 only: the masks of rectangle `g`'s output `out`.
     pub fn masks(&mut self, g: &RectGeom, out: &[u16], t: u8, pie: bool) -> &[u16] {
         let layout = MapLayout::new(g.w as usize, g.h as usize);
-        self.prepare_map(&layout);
+        // (The PIE kernel zeroes the border rows itself: no memset, which runs from ROM here.)
+        if !pie || !cfg!(target_arch = "riscv32") {
+            self.prepare_map(&layout);
+        }
         let n = layout.n16 * layout.h;
         let mut mask = core::mem::take(&mut self.mask);
         compute_masks(out, &layout, t, self.map_bytes(), &mut mask[..n], pie);
@@ -638,12 +650,14 @@ impl EdgeDetector {
         found: &mut [Edge; MAX_PER_RECT],
     ) -> RectStats {
         let (w, h, bin) = (g.w as usize, g.h as usize, g.bin as usize);
-        assert!(w <= MAX_W && w * h <= MAX_PIXELS, "rectangle too large for the chain sums");
+        assert!(w <= MAX_W && w * h <= MAX_PIXELS && h < 254, "rectangle too large for the chain sums");
         let t = p.threshold[(bin - 1).min(1)];
         let layout = MapLayout::new(w, h);
         let use_pie = self.use_pie;
         let t0 = cycles();
-        PROFILE_INSTRET.store(instret(), core::sync::atomic::Ordering::Relaxed);
+        if PROFILE_PHASES {
+            PROFILE_INSTRET.store(instret(), core::sync::atomic::Ordering::Relaxed);
+        }
         self.masks(g, out, t, use_pie);
         let t0 = profile(0, t0);
         let mut stats = RectStats::default();
@@ -652,34 +666,57 @@ impl EdgeDetector {
         // Locals, not `self.` fields, fixed-size tables and unchecked indexing: this loop runs
         // per edgel. Indices are in range by construction: columns i < w (labels at i .. i + 4 of
         // w + 4), labels < n_chains <= MAX_CHAINS.
+        // Labels are tagged with their row: (base + j + 2) << 8 | chain (chains < 256; tags 0 and
+        // 255 never match), so a label row never needs clearing: an entry is a neighbour only if
+        // its tag is the row's.
+        // The link angle in 1/256 turns (libm: computed once per `link_cos`, not per rectangle).
+        if self.link.0 != p.link_cos.to_bits() {
+            self.link = (p.link_cos.to_bits(), turns(libm::sqrtf(1.0 - p.link_cos * p.link_cos), p.link_cos));
+        }
+        let link = self.link.1;
         let n16 = layout.n16;
-        let Self { chains, parent, prev, cur, written_prev, written_cur, mask, .. } = self;
-        let mask = &mask[..n16 * h];
-        prev[..w + 4].fill(NONE);
-        cur[..w + 4].fill(NONE);
-        written_prev.clear();
-        written_cur.clear();
+        let Self { chains, parent, prev, cur, mask, tag_base, .. } = self;
+        let mask = mask[..n16 * h].as_ptr();
+        // Tags run on from rectangle to rectangle (labels of earlier ones never match); the label
+        // rows are cleared only when the tags would pass 254.
+        if *tag_base as usize + h + 2 > 254 {
+            prev.fill(0);
+            cur.fill(0);
+            *tag_base = 0;
+        }
+        let base = *tag_base;
+        *tag_base = base + h as u16 + 1;
+        let (pp, cp) = (prev.as_mut_ptr(), cur.as_mut_ptr());
+        let outp = out[..w * h].as_ptr();
         let mut n_chains = 0usize;
-        let link = turns(libm::sqrtf(1.0 - p.link_cos * p.link_cos), p.link_cos);
         let deriv = &tables.deriv_signed;
         let edgel_dir = tables.edgel_dir.as_ptr();
         let mut left = max_edgels;
         let chains = chains.as_mut_ptr();
         let parent = parent.as_mut_ptr();
-        'rows: for j in 0..h {
-            // The row before becomes `prev`; `cur` held row j - 2: clear what was set in it.
-            core::mem::swap(prev, cur);
-            core::mem::swap(written_prev, written_cur);
-            for &i in written_cur.iter() {
-                cur[i as usize] = NONE;
+        // The mask words in order, skipping zeros (most of them: empty rows cost nothing else).
+        // Row j's labels go to `prev` (j even) or `cur` (j odd), its neighbours above are in the
+        // other one: rows skipped leave only labels with older tags behind.
+        let total = n16 * h;
+        let (mut idx, mut j, mut row_start) = (0usize, 0usize, 0usize);
+        'rows: loop {
+            while idx < total && unsafe { *mask.add(idx) } == 0 {
+                idx += 1;
             }
-            written_cur.clear();
-            let (pp, cp) = (prev.as_ptr(), cur.as_mut_ptr());
-            let row = &out[j * w..(j + 1) * w];
-            for (kk, &word) in mask[j * n16..(j + 1) * n16].iter().enumerate() {
-                if word == 0 {
-                    continue;
-                }
+            if idx == total {
+                break;
+            }
+            while idx >= row_start + n16 {
+                row_start += n16;
+                j += 1;
+            }
+            let kk = idx - row_start;
+            let word = unsafe { *mask.add(idx) };
+            idx += 1;
+            let (pp, cp) = if j & 1 == 0 { (cp, pp) } else { (pp, cp) };
+            let (tp, tc) = ((base + j as u16 + 1) << 8, (base + j as u16 + 2) << 8);
+            let row = unsafe { outp.add(j * w) };
+            {
                 let mut bits = unpermute(word) as u32;
                 while bits != 0 {
                     let i = 16 * kk + ctz(bits) as usize;
@@ -689,7 +726,7 @@ impl EdgeDetector {
                         break 'rows;
                     }
                     left -= 1;
-                    let px = unsafe { *row.get_unchecked(i) };
+                    let px = unsafe { *row.add(i) };
                     let (kx, ky) = (((px & 0xFF) >> 2) as usize, (px >> 10) as usize);
                     let (gx, gy) = unsafe { (*deriv.get_unchecked(kx), *deriv.get_unchecked(ky)) };
                     let (ax, ay) = (gx.unsigned_abs(), gy.unsigned_abs());
@@ -703,22 +740,22 @@ impl EdgeDetector {
                     let mut joined = NONE;
                     let mut last = NONE;
                     macro_rules! visit {
-                        ($c:expr) => {
+                        ($c:expr, $tag:expr) => {
                             let c = $c;
-                            if c != NONE && c != last {
+                            if c & 0xFF00 == $tag && c != last {
                                 last = c;
-                                joined = visit(chains, parent, c, joined, d, link, tables);
+                                joined = visit(chains, parent, c & 0xFF, joined, d, link, tables);
                             }
                         };
                     }
                     unsafe {
-                        visit!(*cp.add(i + 1));
-                        visit!(*pp.add(i + 2));
-                        visit!(*pp.add(i + 1));
-                        visit!(*pp.add(i + 3));
-                        visit!(*cp.add(i));
-                        visit!(*pp.add(i));
-                        visit!(*pp.add(i + 4));
+                        visit!(*cp.add(i + 1), tc);
+                        visit!(*pp.add(i + 2), tp);
+                        visit!(*pp.add(i + 1), tp);
+                        visit!(*pp.add(i + 3), tp);
+                        visit!(*cp.add(i), tc);
+                        visit!(*pp.add(i), tp);
+                        visit!(*pp.add(i + 4), tp);
                     }
                     let _ = last;
                     let (x, y) = (i as u16, j as u16);
@@ -734,8 +771,7 @@ impl EdgeDetector {
                         }
                         n_chains += 1;
                     }
-                    unsafe { *cp.add(i + 2) = joined };
-                    written_cur.push(i as u16 + 2);
+                    unsafe { *cp.add(i + 2) = tc | joined };
                     let c = unsafe { &mut *chains.add(joined as usize) };
                     let (xu, yu) = (i as u32, j as u32);
                     c.n += 1;

@@ -1303,10 +1303,12 @@ fn benchmark_edges(encoder: &RectEncoder, fe: &mut FrameEdges) {
             let ins = instret().wrapping_sub(i0) as f32 / 20.0;
             log::info!("  pattern {pattern}: {c:.0} cycles, {ins:.0} instructions per detect ({:.0} per edgel)", ins / st.edgels.max(1) as f32);
             let pr: [u32; 6] = core::array::from_fn(|k| edges::PROFILE[k].load(SeqCst) / 20);
-            log::info!(
-                "  pattern {pattern}: cycles / instructions per detect: masks {} / {}, chains {} / {}, segments {} / {}",
-                pr[0], pr[3], pr[1], pr[4], pr[2], pr[5]
-            );
+            if edges::PROFILE_PHASES {
+                log::info!(
+                    "  pattern {pattern}: cycles / instructions per detect: masks {} / {}, chains {} / {}, segments {} / {}",
+                    pr[0], pr[3], pr[1], pr[4], pr[2], pr[5]
+                );
+            }
 
             log::info!(
                 "edge detector, pattern {pattern}: {} edgels, {} chains, {} found: {:.0} cycles per edgel after the masks",
@@ -1324,11 +1326,30 @@ fn benchmark_edges(encoder: &RectEncoder, fe: &mut FrameEdges) {
         for u in &mut us {
             result.clear(n);
             fe.start(&encoder.params());
+            for c in &edges::PROFILE {
+                c.store(0, SeqCst);
+            }
+            let mcycle = || -> u32 {
+                let c: u32;
+                unsafe { core::arch::asm!("csrr {0}, mcycle", out(reg) c) };
+                c
+            };
             let t = now_us();
+            let c0 = mcycle();
             for i in 0..n {
                 fe.rect(i, &encoder.rects()[i], encoder.output(i), &mut result);
             }
+            let all = mcycle().wrapping_sub(c0);
             *u = now_us().wrapping_sub(t);
+            let pr: [u32; 6] = core::array::from_fn(|k| edges::PROFILE[k].load(SeqCst));
+            if edges::PROFILE_PHASES {
+                log::info!(
+                    "  frame: {all} cycles; masks {} / {}, chains {} / {}, segments {} / {} (cycles / instructions)",
+                    pr[0], pr[3], pr[1], pr[4], pr[2], pr[5]
+                );
+            } else {
+                log::info!("  frame: {all} cycles");
+            }
         }
         let px = encoder.pixels() as f32;
         log::info!(
@@ -1920,15 +1941,21 @@ async fn report_loop() -> ! {
             "  results on core 0: {got} (missed {missed}), last slice -> core 0 avg {lat_avg} max {lat_max} us, \
              hand-off max {handoff_max} us | edgels {} segments {} (max {}, dropped {}) per frame, {} truncated \
              | budget per frame {frame_us:.0} us: camera core encode {encode_us}, idle {:.0}% | core 0 edges {edge_us} \
-             us per frame, load {edge_load:.0}%, {abandoned} frames abandoned, kcycles / kinstructions: masks {} / {}, \
-             chains {} / {}, segments {} / {}{}",
+             us per frame, load {edge_load:.0}%, {abandoned} frames abandoned{}{}",
             EDGELS_SUM.swap(0, SeqCst) / got.max(1),
             SEGMENTS_SUM.swap(0, SeqCst) / got.max(1),
             SEGMENTS_MAX.swap(0, SeqCst),
             SEGMENTS_DROPPED.swap(0, SeqCst),
             TRUNCATED.swap(0, SeqCst),
             100.0 - busy,
-            phases[0] / 1000, phases[3] / 1000, phases[1] / 1000, phases[4] / 1000, phases[2] / 1000, phases[5] / 1000,
+            if edges::PROFILE_PHASES {
+                alloc::format!(
+                    ", kcycles / kinstructions: masks {} / {}, chains {} / {}, segments {} / {}",
+                    phases[0] / 1000, phases[3] / 1000, phases[1] / 1000, phases[4] / 1000, phases[2] / 1000, phases[5] / 1000
+                )
+            } else {
+                String::new()
+            },
             if lag_min != u32::MAX { alloc::format!(" | moves applied after {lag_min}..{lag_max_moves} frames") } else { String::new() }
         );
         let mode = match MODE.load(SeqCst) {

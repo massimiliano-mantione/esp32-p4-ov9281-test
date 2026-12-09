@@ -16,7 +16,8 @@
 //                    uint32_t stride, const uint8_t *params);
 // Candidate bytes M (see `edges::candidate`) of `rows` rows of n8 x 8 encoded pixels (contiguous,
 // 16-byte aligned) into the map: row j at map + j * stride, 16 bytes per 16 pixels (the last
-// group's upper 8 bytes zero if n8 is odd), and 16 zero bytes before each row.
+// group's upper 8 bytes zero if n8 is odd), and 16 zero bytes before each row. Also zeroes rows
+// -1 and h and the pads around them (stride + 16 bytes each), which the thinning reads.
 // params (bytes): [0] 0xFC, [1] 1, [2] 2 T - 1.
     .global edge_mag_rows
     .type edge_mag_rows, @function
@@ -34,6 +35,18 @@ edge_mag_rows:
     srli    t3, a1, 1               // pairs of vectors per row
     andi    t5, a1, 1               // a last single vector
     mv      t4, a4                  // stride
+    // Zero rows -1 and h with the pads around them (the thinning reads them): stride + 16
+    // bytes from the pad of row -1, then from the pad of row h (at the end).
+    srli    t6, a4, 4
+    addi    t6, t6, 1               // vectors in stride + 16 bytes
+    sub     s0, a3, a4
+    addi    s0, s0, -16
+    esp.zero.q      q0
+    mv      t1, t6
+5:
+    esp.vst.128.ip  q0, s0, 16
+    addi    t1, t1, -1
+    bnez    t1, 5b
 
 // M of 16 pixels: q0 = pixels 0..7, q1 = pixels 8..15 -> q0 (q2, q3 temporaries).
 .macro MAG16
@@ -75,7 +88,14 @@ edge_mag_rows:
     add     a3, a3, t4
     addi    t2, t2, -1
     bnez    t2, 1b
-9:
+9:  // a3 = row h
+    addi    s0, a3, -16
+    esp.zero.q      q0
+    mv      t1, t6
+6:
+    esp.vst.128.ip  q0, s0, 16
+    addi    t1, t1, -1
+    bnez    t1, 6b
     lw      s0, 12(sp)
     lw      s1, 8(sp)
     addi    sp, sp, 16

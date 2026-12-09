@@ -76,9 +76,14 @@ user's call (ota-test protocol integration, real edge detection, companding retu
 - `asm/pie_spike.S`: q-register load/store helpers; build.rs assembles every listed asm/*.S.
 
 ## New traps
-- Edge detection cost (step 8): ~1.85 ms per frame fixed (PIE masks ~1 ms + per-rect overhead),
-  plus ~2 us per edgel (scalar chaining: ~400 instructions per edgel at IPC ~0.5; floats vs
-  integers and opt-level 3 vs "s" made no difference). Too much for the camera core at 137 fps.
+- Edge detection cost (step 8): ~1.17 ms per frame fixed (59 rects: PIE masks ~1 ms, the rest
+  per rect), plus ~1.8 us per edgel (scalar chaining: ~350 instructions per edgel at IPC ~0.5;
+  floats vs integers and opt-level 3 vs "s" made no difference). Too much for the camera core at
+  137 fps; core 0 ~76% at ~2200 edgels. `edges::PROFILE_PHASES` turns on the phase counters.
+- memset/memcpy link to the ROM's (0x4fc0_02xx): ~700 B of `fill`s and array zeroing per rect in
+  the edge detector cost ~1400 cycles per rect; removing them (row tags for the label rows, border
+  rows zeroed by the PIE kernel, a kept `found`) saved ~80k cycles per frame. Avoid small
+  per-call fills in hot paths.
 - On core 0 the priority-2 interrupt executor did not preempt the priority-1 one (hand-off 3.7 ms
   until the edge task yielded): long tasks there must yield.
 - PIE scalar operands are x8..x15 only (a0-a5, s0, s1): `esp.movx.w.sar t0` does not assemble.
