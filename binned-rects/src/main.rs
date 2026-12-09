@@ -1,5 +1,5 @@
 //! OV9281 2x2 binned (by the sensor) on ESP32-P4 rev v1.3, esp-hal + Embassy on both cores,
-//! processed "racing the beam" (step 3 of the plan in README.md).
+//! processed "racing the beam" into rectangles (step 4 of the plan in README.md).
 //!
 //! - The sensor outputs a `WIDTH` x `HEIGHT` window of its binned image (horizontal and vertical
 //!   crop, `Sensor::set_mode_binned`).
@@ -8,9 +8,10 @@
 //!   bursts): slice n of the stream lands in slot n % SLOTS. The block-done interrupt publishes it
 //!   (`READY`) and wakes the camera task.
 //! - Core 1 is the camera core: it owns the sensor (SCCB), the receive path and its interrupts,
-//!   and runs one Embassy task that processes every slice as soon as it lands (for now the ring
-//!   encoder of ../no-hardware-binning, at the sensor's binned resolution) and restarts the receive
-//!   path when no slice arrives for `STALL_US` (the stall watchdog).
+//!   and runs one Embassy task that processes every slice as soon as it lands (the rectangle
+//!   encoder, `rects.rs`: the output is a set of rectangles of 16-bit dx/dy/gray pixels, each one
+//!   complete as soon as its rows are in) and restarts the receive path when no slice arrives for
+//!   `STALL_US` (the stall watchdog).
 //! - Core 0 runs the report (once a second, previews every 10 s); later the robot logic.
 //!
 //! Slot reuse: once block n + SLOTS - 1 is complete, the DMA writes slice n + SLOTS into slice n's
@@ -27,6 +28,7 @@ extern crate alloc;
 mod camera;
 mod console;
 mod fmath;
+mod rects;
 mod ring;
 mod sensor;
 
@@ -57,7 +59,8 @@ use static_cell::StaticCell;
 
 #[allow(unused_imports)]
 use fmath::F32Ext;
-use ring::{Occluder, RingEncoder, RingGeometry};
+use rects::{Rect, RectEncoder};
+use ring::{Occluder, RingGeometry};
 use sensor::Sensor;
 
 esp_bootloader_esp_idf::esp_app_desc!();
@@ -75,20 +78,37 @@ const MIPI_PHY_LDO_MV: i32 = 2500;
 // Sensor mode: 2x2 binned, cropped.
 // ---------------------------------------------------------------------------------------------
 
+/// What the camera is set up for: window, frame rate and rectangles.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[allow(dead_code)]
+enum Robot {
+    /// The floor ring out to the horizon (r = 193 binned px at 2.14 px per degree) minus the
+    /// robot's shadow: 448 x 400, covered by `band_cover` rectangles.
+    Minisumo,
+    /// 90 degrees vertically (448 x 208), `LF_BANDS` bands of `LF_WIDTH` columns that can move
+    /// horizontally ("turning the head").
+    LineFollower,
+}
+const ROBOT: Robot = Robot::Minisumo;
+
 /// Output window in binned pixels (width a multiple of 32, so that 16-row slices are whole
-/// 512-byte bursts), centred on the binned image plus the shifts. Minisumo: the ring out to the
-/// horizon is r = 193 (2.14 px per degree), and the encoder keeps 24 px from the left and right
-/// edges: 448 x 400.
+/// 512-byte bursts), centred on the binned image plus the shifts.
 const WIDTH: u32 = 448;
-const HEIGHT: u32 = 400;
+const HEIGHT: u32 = match ROBOT {
+    Robot::Minisumo => 400,
+    Robot::LineFollower => 208,
+};
 const X_SHIFT: i16 = 0;
 const Y_SHIFT: i16 = 0;
 
 /// Line length (register units: 2 pixel clocks at 160 MHz -> 9.1 us at 728). Shorter lines never
 /// stream (measured in both binned and full-resolution modes).
 const HTS: u16 = 728;
-/// Frame length in lines (frame rate = 1 / (VTS x line time)): 471 = 232.7 fps at 400 rows.
-const VTS: u16 = 700;
+/// Frame length in lines (frame rate = 1 / (VTS x line time)); at least HEIGHT + 30.
+const VTS: u16 = match ROBOT {
+    Robot::Minisumo => 800,     // 137 fps
+    Robot::LineFollower => 279, // 392 fps
+};
 /// Exposure time; must stay below (VTS - 10) lines.
 const EXPOSURE_US: u32 = 1820;
 /// Analog gain, 0x3509 (0x10 = 1x, 4 fractional bits).
@@ -163,8 +183,18 @@ const PREVIEW_EVERY_REPORTS: u32 = 10;
 // Ring: the floor area the robot does not hide, from the lens and robot model.
 // ---------------------------------------------------------------------------------------------
 
-/// Extra binning in the encoder: none (the sensor bins).
-const RING_BIN: usize = 1;
+/// Minisumo rectangles: bands of this many window rows.
+const BAND_ROWS: usize = 16;
+/// Minisumo: blocks whose ring pixels are all less than this far from the vertical (degrees) are
+/// encoded at bin 2 (the near floor is oversampled); `None`: all at bin 1.
+const BIN2_BELOW_DEG: Option<f32> = Some(70.0);
+/// Line follower: bands, their width (window pixels; 192 ~ 90 degrees) and bin.
+const LF_BANDS: usize = 6;
+const LF_WIDTH: usize = 192;
+const LF_BIN: usize = 2;
+/// Line follower test: move the bands by 8 px every frame, back and forth across the window.
+const HEAD_SWEEP: bool = true;
+
 /// Lens: equidistant fisheye, 4.28 px per degree at full resolution, 2.14 binned (90 degrees at
 /// r = 193), centred on the binned image.
 const PX_PER_DEG: f32 = 2.14;
@@ -188,7 +218,20 @@ fn ring_geometry() -> RingGeometry {
     }
 }
 
-/// One in this many pixels of each output slice feeds the gray-stretch histogram.
+fn rect_set(robot: Robot, bin2_below_deg: Option<f32>, lf_bin: usize) -> Result<alloc::vec::Vec<Rect>, String> {
+    match robot {
+        Robot::Minisumo => rects::band_cover(
+            WIDTH as usize,
+            HEIGHT as usize,
+            &ring_geometry(),
+            BAND_ROWS,
+            bin2_below_deg.map(|deg| deg * PX_PER_DEG),
+        ),
+        Robot::LineFollower => Ok(rects::column_bands(WIDTH as usize, HEIGHT as usize, LF_WIDTH, LF_BANDS, lf_bin)),
+    }
+}
+
+/// One in this many pixels of each rectangle feeds the gray-stretch histogram.
 const HISTOGRAM_STEP: usize = 64;
 
 // ---------------------------------------------------------------------------------------------
@@ -313,7 +356,9 @@ static FRAME_LATENCY_N: AtomicU32 = AtomicU32::new(0);
 static BUSY_US: AtomicU32 = AtomicU32::new(0);
 static BUSY_N: AtomicU32 = AtomicU32::new(0); // slices processed (BUSY_US is their total time)
 static BUSY_MAX: AtomicU32 = AtomicU32::new(0); // longest slice, us
-static ENCODE_US: AtomicU32 = AtomicU32::new(0); // ring encoding time of the processed frames
+static ENCODE_US: AtomicU32 = AtomicU32::new(0); // encoding time of the processed frames
+static START_MAX: AtomicU32 = AtomicU32::new(0); // longest frame start (position changes: re-planning), us
+static REPLANS: AtomicU32 = AtomicU32::new(0);
 static STRETCH: AtomicU32 = AtomicU32::new(0); // gray stretch range of the last frame: lo | hi << 16
 
 /// Set by the camera core once the stream runs (the report starts then).
@@ -333,8 +378,8 @@ static PREVIEW_STATE: AtomicU8 = AtomicU8::new(PREVIEW_IDLE);
 const PREVIEW_IDLE: u8 = 0;
 const PREVIEW_WANTED: u8 = 1;
 const PREVIEW_READY: u8 = 2;
-/// Samples of one frame: raw image, and encoded ring gray level and gradient (`OUTSIDE` if the
-/// sample is not in the ring).
+/// Samples of one frame: raw image, and encoded gray level and gradient (`OUTSIDE` if the sample is
+/// not in a rectangle).
 struct Preview {
     raw: PreviewSamples,
     gray: PreviewSamples,
@@ -373,11 +418,12 @@ fn preview_x(c: usize) -> usize {
 /// Results accumulated over the slices of one frame.
 struct FrameState {
     complete: bool,
+    frames: u32,
 
-    encoder: RingEncoder,
+    encoder: RectEncoder,
     encode_us: u32,
-    /// Output slices of this frame already consumed (histogram, preview).
-    out_done: usize,
+    /// Rectangles of this frame already consumed (histogram, preview).
+    consumed: alloc::vec::Vec<bool>,
 
     want_preview: bool,
     preview: Preview,
@@ -386,9 +432,27 @@ struct FrameState {
 impl FrameState {
     fn start(&mut self) {
         self.complete = true;
-        self.encoder.start_frame();
+        if ROBOT == Robot::LineFollower && HEAD_SWEEP {
+            // Back and forth over the whole window, 8 px (one block at bin 1) per frame.
+            let r = self.encoder.rects()[0];
+            let step = 8 * r.bin as u32;
+            let (lo, hi) = (8 * r.bin as u32, WIDTH - 8 * r.bin as u32 - (r.x_end() - r.x as usize) as u32);
+            let n = (hi - lo) / step;
+            let k = self.frames % (2 * n);
+            let x = lo + step * if k < n { k } else { 2 * n - k };
+            for i in 0..self.encoder.rects().len() {
+                let y = self.encoder.rects()[i].y;
+                let _ = self.encoder.set_position(i, x as u16, y);
+            }
+        }
+        self.frames = self.frames.wrapping_add(1);
+        let t = now_us();
+        if self.encoder.start_frame() {
+            REPLANS.fetch_add(1, SeqCst);
+        }
+        START_MAX.fetch_max(now_us().wrapping_sub(t), SeqCst);
         self.encode_us = 0;
-        self.out_done = 0;
+        self.consumed.fill(false);
         self.want_preview = PREVIEW_STATE.load(SeqCst) == PREVIEW_WANTED;
         if self.want_preview {
             self.preview.gray.fill(OUTSIDE);
@@ -396,49 +460,44 @@ impl FrameState {
         }
     }
 
-    /// The per-slice work: ring encoding, then whatever consumes the completed output slices
-    /// (here: the gray-stretch histogram and the preview), and preview sampling.
+    /// The per-slice work: encoding, then whatever consumes the completed rectangles (here: the
+    /// gray-stretch histogram and the preview), and preview sampling.
     fn process(&mut self, k: usize, pixels: &[u8]) {
         let t = now_us();
         self.encoder.push_rows(k * SLICE_ROWS, pixels);
         self.encode_us += now_us().wrapping_sub(t);
 
-        while self.out_done < self.encoder.out_slices_done() {
-            let j = self.out_done;
-            self.encoder.sample_out_slice(j, HISTOGRAM_STEP);
-            if self.want_preview {
-                self.ring_preview(j);
+        for i in 0..self.consumed.len() {
+            if !self.consumed[i] && self.encoder.is_done(i) {
+                self.consumed[i] = true;
+                self.encoder.sample(i, HISTOGRAM_STEP);
+                if self.want_preview {
+                    self.rect_preview(i);
+                }
             }
-            self.out_done += 1;
         }
 
         if self.want_preview {
-            let base = k * SLICE_BYTES;
-            for r in 0..PREVIEW_ROWS {
-                let y = preview_y(r);
+            let rows = k * SLICE_ROWS..(k + 1) * SLICE_ROWS;
+            for r in (0..PREVIEW_ROWS).filter(|&r| rows.contains(&preview_y(r))) {
+                let line = (preview_y(r) - rows.start) * ROW_BYTES;
                 for c in 0..PREVIEW_COLS {
-                    let x = preview_x(c);
-                    if let Some(&p) = (y * ROW_BYTES + x).checked_sub(base).and_then(|o| pixels.get(o)) {
-                        self.preview.raw[r * PREVIEW_COLS + c] = p.min(OUTSIDE - 1);
-                    }
+                    self.preview.raw[r * PREVIEW_COLS + c] = pixels[line + preview_x(c)].min(OUTSIDE - 1);
                 }
             }
         }
     }
 
-    /// Samples of output slice `j` at the preview points: gray level (0..15) and gradient
-    /// magnitude (|dx| + |dy|, 0..62, companded).
-    fn ring_preview(&mut self, j: usize) {
-        let rows = self.encoder.out_slice_rows();
-        let b = self.encoder.bin();
-        for r in 0..PREVIEW_ROWS {
-            let v = preview_y(r) / b;
-            if v / rows != j {
-                continue;
-            }
+    /// Samples of rectangle `i` (just completed) at the preview points: gray level (0..15) and
+    /// gradient magnitude (|dx| + |dy|, 0..62, companded).
+    fn rect_preview(&mut self, i: usize) {
+        let rect = self.encoder.rects()[i];
+        let out = self.encoder.output(i);
+        let rows = rect.y as usize..rect.y_end();
+        for r in (0..PREVIEW_ROWS).filter(|&r| rows.contains(&preview_y(r))) {
             for c in 0..PREVIEW_COLS {
-                if let Some(p) = self.encoder.pixel(preview_x(c) / b, v) {
-                    let (dx, dy, level) = ring::decode(p);
+                if let Some(o) = rect.index_of(preview_x(c), preview_y(r)) {
+                    let (dx, dy, level) = rects::decode(out[o]);
                     self.preview.gray[r * PREVIEW_COLS + c] = level;
                     self.preview.gradient[r * PREVIEW_COLS + c] = (dx.unsigned_abs() + dy.unsigned_abs()).min(62);
                 }
@@ -503,15 +562,17 @@ fn process_slice(n: u32, k: usize, ready_at: u32, frame: &mut FrameState) {
     BUSY_N.fetch_add(1, SeqCst);
 }
 
-/// Check the PIE ring encoder against its scalar reference on synthetic frames: both bin factors,
-/// noise, extreme 0/255 patterns (saturated derivatives) and non-trivial gains and parameters;
-/// whole-frame output (cases 0..6) and sliced ping-pong output with an occluder (cases 6..10).
+/// Check the PIE rectangle encoder against its scalar reference on synthetic frames pushed in
+/// 16-row slices: bin 1 and 2 rectangles at the window limits and overlapping, noise, extreme 0/255
+/// patterns (saturated derivatives), non-trivial gains and parameters; each rectangle checked as
+/// soon as it is reported complete; then a second frame with moved rectangles, checking that the
+/// first frame's outputs stay intact meanwhile.
 #[inline(never)]
-fn check_ring_encoder() -> bool {
+fn check_rect_encoder() -> bool {
     const W: usize = 192;
     const H: usize = 96;
-    let Some(mut raw) = ring::InternalBuf::<u8>::zeroed(W * H) else {
-        log::error!("ring encoder check: out of memory");
+    let (Some(mut raw1), Some(mut raw2)) = (rects::InternalBuf::<u8>::zeroed(W * H), rects::InternalBuf::<u8>::zeroed(W * H)) else {
+        log::error!("rectangle encoder check: out of memory");
         return false;
     };
     let mut seed = 0x2545_f491u32;
@@ -521,74 +582,108 @@ fn check_ring_encoder() -> bool {
         seed ^= seed << 5;
         seed
     };
+    let set = [
+        Rect::new(8, 2, 40, 20, 1),    // top left limit
+        Rect::new(144, 74, 40, 20, 1), // bottom right limit
+        Rect::new(48, 10, 64, 30, 1),
+        Rect::new(64, 20, 32, 12, 1),  // inside the previous one
+        Rect::new(16, 4, 16, 20, 2),   // bin 2 at the top left limit
+        Rect::new(96, 40, 32, 22, 2),  // bin 2 at the bottom limit
+        Rect::new(160, 2, 8, 92, 1),   // narrow and tall
+    ];
+    let moves = [(2, 96, 50), (4, 144, 40), (6, 8, 2)];
     let mut all_ok = true;
-    for case in 0..10 {
-        let bin = 1 + case % 2;
-        let sliced = case >= 6;
-        for y in 0..H {
-            for x in 0..W {
-                let (fx, fy) = (x as f32 - 96.0, y as f32 - 48.0);
-                let r = (fx * fx + fy * fy).sqrt();
-                raw[y * W + x] = match (case % 6) / 2 {
-                    0 => ((rnd() >> 29) as f32 + 40.0 + 120.0 * (r > 30.0 && r < 34.0) as u8 as f32
-                        + 30.0 * ((x / 7 + y / 5) % 2) as f32) as u8, // noisy dark floor, a bright ring, a checkerboard
-                    1 => if (rnd() >> 30) == 0 { 255 } else { 0 }, // extreme noise: saturates everything
-                    _ => (rnd() >> 24) as u8,                         // full-range noise
-                };
+    for case in 0..3 {
+        let mut fill = |raw: &mut [u8]| {
+            for y in 0..H {
+                for x in 0..W {
+                    let (fx, fy) = (x as f32 - 96.0, y as f32 - 48.0);
+                    let r = (fx * fx + fy * fy).sqrt();
+                    raw[y * W + x] = match case {
+                        0 => ((rnd() >> 29) as f32 + 40.0 + 120.0 * (r > 30.0 && r < 34.0) as u8 as f32
+                            + 30.0 * ((x / 7 + y / 5) % 2) as f32) as u8, // noisy dark floor, a bright ring, a checkerboard
+                        1 => if (rnd() >> 30) == 0 { 255 } else { 0 }, // extreme noise: saturates everything
+                        _ => (rnd() >> 24) as u8,                     // full-range noise
+                    };
+                }
             }
-        }
-        let occluder = sliced.then(|| Occluder::sloped_box(40.0 / 1.4, 50.0, 50.0, 30.0, 0.0));
-        let geometry = RingGeometry { cx: 96.0, cy: 48.0, r_in: if sliced { 0.0 } else { 12.0 }, r_out: 40.0, occluder };
-        let slice_rows = 8; // binned rows per output slice; raw rows pushed per call: 8 * bin
-        let mut encoder = match RingEncoder::new(W, H, bin, geometry, if sliced { slice_rows } else { 0 }) {
+        };
+        fill(&mut raw1);
+        fill(&mut raw2);
+        let mut encoder = match RectEncoder::new(W, H, &set) {
             Ok(e) => e,
             Err(e) => {
-                log::error!("ring encoder check: {e}");
+                log::error!("rectangle encoder check: {e}");
                 return false;
             }
         };
-        encoder.set_radial_gain(|r| 0.5 + 3.0 * (r * 0.37).sin().abs());
-        (encoder.stretch.lo, encoder.stretch.hi) = [(300.0, 3000.0), (0.0, 256.0), (2000.0, 9000.0)][(case % 6) / 2];
-        if case % 6 >= 4 {
-            encoder.companding = ring::Companding { knee: 4000, fine: 30, coarse: 10 };
+        encoder.set_gain([1.0, 0.5, 3.9][case]);
+        (encoder.stretch.lo, encoder.stretch.hi) = [(300.0, 3000.0), (0.0, 256.0), (2000.0, 9000.0)][case];
+        if case == 2 {
+            encoder.companding = rects::Companding { knee: 4000, fine: 30, coarse: 10 };
         }
-        encoder.update_params();
-        encoder.start_frame();
         let mut mismatches = 0;
-        if sliced {
-            // As the pipeline does: push one slice, check the output slices it completed.
-            let mut checked = 0;
-            for first in (0..H).step_by(slice_rows * bin) {
-                encoder.push_rows(first, &raw[first * W..(first + slice_rows * bin) * W]);
-                while checked < encoder.out_slices_done() {
-                    mismatches += encoder.check_out_slice_against_reference(&raw, checked);
-                    checked += 1;
+        let mut saved: alloc::vec::Vec<alloc::vec::Vec<u16>> = alloc::vec::Vec::new();
+        for frame in 0..2 {
+            let raw = if frame == 0 { &raw1 } else { &raw2 };
+            if frame == 1 {
+                for &(i, x, y) in &moves {
+                    if let Err(e) = encoder.set_position(i, x, y) {
+                        log::error!("rectangle encoder check: {e}");
+                        return false;
+                    }
                 }
             }
-        } else {
-            encoder.push_rows(0, &raw[..40 * W]); // in 2 parts, as slices would come
-            encoder.push_rows(40, &raw[40 * W..]);
-            mismatches = encoder.check_against_reference(&raw);
+            encoder.update_params(); // the stretch moved after frame 0: the reference uses the same
+            encoder.start_frame();
+            let mut checked = [false; 7];
+            for first in (0..H).step_by(16) {
+                encoder.push_rows(first, &raw[first * W..(first + 16) * W]);
+                for i in 0..set.len() {
+                    if encoder.is_done(i) && !checked[i] {
+                        checked[i] = true;
+                        let r = encoder.rects()[i];
+                        mismatches += encoder.check_against_reference(raw, &r, encoder.output(i));
+                    }
+                }
+                if frame == 1 && first == 48 {
+                    // Halfway through frame 1: frame 0's outputs and layout must be untouched.
+                    for i in 0..set.len() {
+                        let (r, out) = encoder.last(i).unwrap();
+                        if *r != set[i] || out != &saved[i][..] {
+                            log::error!("rectangle encoder check case {case}: frame 0's rectangle {i} changed during frame 1");
+                            all_ok = false;
+                        }
+                    }
+                }
+            }
+            if !checked.iter().all(|&c| c) {
+                log::error!("rectangle encoder check case {case} frame {frame}: rectangles not completed: {checked:?}");
+                all_ok = false;
+            }
+            if !encoder.finish_frame() {
+                log::error!("rectangle encoder check case {case} frame {frame}: frame incomplete");
+                all_ok = false;
+            }
+            if frame == 0 {
+                saved = (0..set.len()).map(|i| encoder.last(i).map_or(alloc::vec::Vec::new(), |(_, o)| o.to_vec())).collect();
+            }
         }
         if mismatches > 0 {
-            log::error!("ring encoder check case {case} (bin {bin}): {mismatches} of {} pixels differ", encoder.pixels());
-            all_ok = false;
-        }
-        if !encoder.finish_frame() {
-            log::error!("ring encoder check case {case}: frame incomplete");
+            log::error!("rectangle encoder check case {case}: {mismatches} pixels differ");
             all_ok = false;
         }
     }
     if all_ok {
-        log::info!("ring encoder (PIE) matches its scalar reference (10 synthetic frames, 4 of them sliced)");
+        log::info!("rectangle encoder (PIE) matches its scalar reference (3 cases x 2 frames, {} rectangles, bins 1 and 2, moved)", set.len());
     }
     all_ok
 }
 
-/// Time the ring encoder on a whole frame pushed slice by slice from the slot buffers (whatever
-/// they hold: the kernels' timing does not depend on the data), before streaming starts.
+/// Time the rectangle encoder on a whole frame pushed slice by slice from the slot buffers
+/// (whatever they hold: the kernels' timing does not depend on the data), before streaming starts.
 #[inline(never)]
-fn benchmark_ring_encoder(encoder: &mut RingEncoder) {
+fn benchmark_rect_encoder(encoder: &mut RectEncoder, label: &str) {
     // Noise in the slots, so that the gray stretch and histogram see something.
     let mut seed = 0x1234_5678u32;
     for slot in 0..SLOTS {
@@ -602,45 +697,66 @@ fn benchmark_ring_encoder(encoder: &mut RingEncoder) {
         camera::cache_writeback_invalidate(p, SLICE_BYTES);
     }
     let mut per_slice = [0u32; SLICES];
-    let t = now_us();
-    encoder.start_frame();
-    for k in 0..SLICES {
-        let slot = slot_buf(k % SLOTS);
-        camera::cache_invalidate(slot, SLICE_BYTES);
+    let n = encoder.rects().len();
+    let mut best = u32::MAX;
+    for _ in 0..3 {
+        // Force a re-plan: same positions, marked as moved.
+        for i in 0..n {
+            let r = encoder.rects()[i];
+            let _ = encoder.set_position(i, r.x + 8 * r.bin as u16, r.y);
+        }
+        encoder.start_frame();
+        for i in 0..n {
+            let r = encoder.rects()[i];
+            let _ = encoder.set_position(i, r.x - 8 * r.bin as u16, r.y);
+        }
         let t = now_us();
-        encoder.push_rows(k * SLICE_ROWS, unsafe { core::slice::from_raw_parts(slot, SLICE_BYTES) });
-        per_slice[k] = now_us().wrapping_sub(t);
+        encoder.start_frame();
+        let plan_us = now_us().wrapping_sub(t);
+        let t = now_us();
+        for k in 0..SLICES {
+            let slot = slot_buf(k % SLOTS);
+            camera::cache_invalidate(slot, SLICE_BYTES);
+            let t = now_us();
+            encoder.push_rows(k * SLICE_ROWS, unsafe { core::slice::from_raw_parts(slot, SLICE_BYTES) });
+            per_slice[k] = now_us().wrapping_sub(t);
+        }
+        let us = now_us().wrapping_sub(t);
+        let t = now_us();
+        for i in 0..n {
+            encoder.sample(i, HISTOGRAM_STEP);
+        }
+        let histogram_us = now_us().wrapping_sub(t);
+        encoder.finish_frame();
+        if us < best {
+            best = us;
+            let mhz = esp_hal::clock::cpu_clock().as_mhz();
+            let cycles = us as f32 * mhz as f32 / encoder.pixels() as f32;
+            log::info!(
+                "{label}: {us} us per frame ({cycles:.1} cycles per output pixel at {mhz} MHz), re-plan {plan_us} us, \
+                 histogram {histogram_us} us; per slice, us: {per_slice:?}"
+            );
+        }
     }
-    let us = now_us().wrapping_sub(t);
-    // Per-slice overheads of the pipeline: cache invalidation of a slot, histogram sampling.
-    let t = now_us();
-    for slot in 0..SLOTS {
-        camera::cache_invalidate(slot_buf(slot), SLICE_BYTES);
+}
+
+/// A 64 x 24 map of a rectangle set: the bin of the rectangle covering each preview point ('+'
+/// where two overlap), blank outside.
+fn print_rect_map(rects: &[Rect]) {
+    let mut out = String::with_capacity((PREVIEW_COLS + 1) * PREVIEW_ROWS + 1);
+    out.push('\n');
+    for r in 0..PREVIEW_ROWS {
+        for c in 0..PREVIEW_COLS {
+            let mut hits = rects.iter().filter(|q| q.index_of(preview_x(c), preview_y(r)).is_some());
+            out.push(match (hits.next(), hits.next()) {
+                (None, _) => ' ',
+                (Some(q), None) => (b'0' + q.bin) as char,
+                _ => '+',
+            });
+        }
+        out.push('\n');
     }
-    let invalidate_us = now_us().wrapping_sub(t) as f32 / SLOTS as f32;
-    let t = now_us();
-    for j in 0..encoder.out_slices_done() {
-        encoder.sample_out_slice(j, HISTOGRAM_STEP);
-    }
-    let histogram_us = now_us().wrapping_sub(t);
-    log::info!(
-        "overheads: cache invalidation {invalidate_us:.1} us per slot ({:.0} us per frame), \
-         histogram (1 in {HISTOGRAM_STEP} pixels) {histogram_us} us per frame",
-        invalidate_us * SLICES as f32
-    );
-    let mhz = esp_hal::clock::cpu_clock().as_mhz();
-    let cycles = us as f32 * mhz as f32 / encoder.pixels() as f32;
-    log::info!("ring encoder: {us} us per frame ({cycles:.1} cycles per output pixel at {mhz} MHz)");
-    log::info!(
-        "ring encoder per slice ({SLICE_ROWS} rows, arriving every {} us at HTS {HTS}), us: {per_slice:?}",
-        SLICE_ROWS as u32 * line_ns(HTS) / 1000
-    );
-    let raw = |v: usize| -> *const u8 {
-        let n = v / SLICE_ROWS;
-        unsafe { slot_buf(n % SLOTS).add((v % SLICE_ROWS) * ROW_BYTES) }
-    };
-    let [bin, hpass, encode, bin_hot] = encoder.profile(raw, now_us);
-    log::info!("ring encoder profile, us: bin {bin} (cache hot {bin_hot}), horizontal {hpass}, encode {encode}");
+    log::info!("rectangles (bin of each preview point):{out}");
 }
 
 /// Enable the PIE (Espressif's 128-bit SIMD extension) on the calling core.
@@ -731,23 +847,37 @@ async fn camera_task(hw: CameraHw) {
 }
 
 async fn camera_main(hw: CameraHw) -> Result<(), String> {
-    // ---- Ring encoder, self-test, benchmark ---------------------------------------------------
+    // ---- Rectangle encoder, self-test, benchmarks ---------------------------------------------
+    check_rect_encoder();
+    if let Some([bin1, bin2, hpass, encode]) = rects::kernel_cycles(200, now_us, esp_hal::clock::cpu_clock().as_mhz()) {
+        log::info!("kernels, cache hot, cycles per 8 output lanes: bin 1 {bin1:.1}, bin 2 {bin2:.1}, horizontal {hpass:.1}, encode {encode:.1}");
+    }
+    let free = esp_alloc::HEAP.free();
+    {
+        // The other bin choice, for comparison (built and dropped first: both do not fit).
+        let (bin2, lf_bin) = (if BIN2_BELOW_DEG.is_some() { None } else { Some(70.0) }, 3 - LF_BIN);
+        let rects = rect_set(ROBOT, bin2, lf_bin)?;
+        let mut encoder = RectEncoder::new(WIDTH as usize, HEIGHT as usize, &rects)?;
+        let label = alloc::format!("{ROBOT:?} {} rectangles, {} px (bin 2 below {bin2:?} deg, line follower bin {lf_bin})", rects.len(), encoder.pixels());
+        benchmark_rect_encoder(&mut encoder, &label);
+    }
     let t = Instant::now();
-    let mut encoder = RingEncoder::new(WIDTH as usize, HEIGHT as usize, RING_BIN, ring_geometry(), SLICE_ROWS / RING_BIN)?;
+    let rect_list = rect_set(ROBOT, BIN2_BELOW_DEG, LF_BIN)?;
+    let set_up_ms = t.elapsed().as_millis();
+    let mut encoder = RectEncoder::new(WIDTH as usize, HEIGHT as usize, &rect_list)?;
+    let bin2_px: usize = rect_list.iter().filter(|r| r.bin == 2).map(Rect::pixels).sum();
     log::info!(
-        "ring encoder: {:?}, bin {RING_BIN}: {} output rows, {} pixels, output slices of {} rows ({} pixels max), \
-         {} B of heap (free now {} B), set up in {} ms",
-        encoder.geometry(),
-        encoder.rows().len(),
+        "{ROBOT:?}: {} rectangles ({} at bin 2), {} px ({bin2_px} at bin 2), set generated in {set_up_ms} ms; \
+         encoder {} B of heap (free before {free} B, now {} B)",
+        rect_list.len(),
+        rect_list.iter().filter(|r| r.bin == 2).count(),
         encoder.pixels(),
-        encoder.out_slice_rows(),
-        encoder.out_capacity(),
         encoder.memory(),
         esp_alloc::HEAP.free(),
-        t.elapsed().as_millis()
     );
-    check_ring_encoder();
-    benchmark_ring_encoder(&mut encoder);
+    print_rect_map(&rect_list);
+    let label = alloc::format!("{ROBOT:?} {} rectangles, {} px (bin 2 below {BIN2_BELOW_DEG:?} deg, line follower bin {LF_BIN})", rect_list.len(), encoder.pixels());
+    benchmark_rect_encoder(&mut encoder, &label);
 
     // ---- MIPI PHY power, SCCB and sensor ------------------------------------------------------
     let (dref, mul) = camera::ldo_enable(MIPI_PHY_LDO_MV);
@@ -794,9 +924,10 @@ async fn camera_main(hw: CameraHw) -> Result<(), String> {
 
     let mut frame = FrameState {
         complete: false,
+        frames: 0,
+        consumed: alloc::vec![false; encoder.rects().len()],
         encoder,
         encode_us: 0,
-        out_done: 0,
         want_preview: false,
         preview: Preview::new(),
     };
@@ -1007,6 +1138,7 @@ async fn report_loop() -> ! {
         let busy_per_slice = busy_us / BUSY_N.swap(0, SeqCst).max(1);
         let busy_max = BUSY_MAX.swap(0, SeqCst);
         let encode_us = ENCODE_US.swap(0, SeqCst) / processed.max(1);
+        let (start_max, replans) = (START_MAX.swap(0, SeqCst), REPLANS.swap(0, SeqCst));
         let stretch = STRETCH.load(SeqCst);
         (total_incomplete, total_skipped, total_torn) =
             (total_incomplete + incomplete, total_skipped + skipped, total_torn + torn);
@@ -1021,7 +1153,8 @@ async fn report_loop() -> ! {
              slices skipped {skipped} ({total_skipped}), torn {torn} ({total_torn}), lag max {lag_max} | \
              latency us: wake max {wake_max}, slice avg {latency_avg} max {latency_max}, \
              frame avg {frame_latency_avg} max {frame_latency_max} | \
-             load {busy:.1}% ({busy_per_slice} us/slice, max {busy_max}), waits {wakes} | ring {encode_us} us/frame, \
+             load {busy:.1}% ({busy_per_slice} us/slice, max {busy_max}), waits {wakes} | rects {encode_us} us/frame, \
+             start max {start_max} us ({replans} re-plans), \
              gray {gray_lo}..{gray_hi} | CSI errors {csi_errors} (0x{csi_flags:x}), DMA errors {dma_errors} \
              (0x{dma_flags:x}), late {dma_multi}, restarts {}",
             RESTARTS.load(SeqCst)
@@ -1051,8 +1184,8 @@ async fn report_loop() -> ! {
             // READY: this core owns PREVIEW until it sets IDLE.
             let p = unsafe { &*PREVIEW.0.get() };
             print_preview("image", &p.raw, 255);
-            print_preview("ring gray", &p.gray, 15);
-            print_preview("ring gradient", &p.gradient, 40);
+            print_preview("rects gray", &p.gray, 15);
+            print_preview("rects gradient", &p.gradient, 40);
             PREVIEW_STATE.store(PREVIEW_IDLE, SeqCst);
         }
     }

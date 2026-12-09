@@ -1,23 +1,35 @@
 # binned-rects: OV9281 binned, racing the beam, rectangle outputs, PSRAM slots, Embassy (P4 rev v1.3)
 
 Merge of `../plain-esp32-hal` (2x2 sensor binning) and `../no-hardware-binning` (DMA slice ring),
-being built step by step (plan and results in README.md: read it first). Steps 1-3 are done
-(spikes, binned slice pipeline in Embassy); next: step 4, the rectangle encoder.
+being built step by step (plan and results in README.md: read it first). Steps 1-4 are done
+(spikes, binned slice pipeline in Embassy, rectangle encoder); next: step 5, PSRAM slot pool and
+capture modes.
 
-## Program structure (step 3)
+## Program structure (step 4)
 - Core 0 `#[esp_rtos::main]`: clocks (MPLL 400), heaps, `esp_rtos::start`, starts core 1
   (`start_second_core`: PIE on, Embassy executor, `camera_task`), waits for `STREAMING`, then
   `report_loop` (1 s Ticker, preview every 10 s via `PREVIEW_STATE`). No watchdog loop here.
-- Core 1 `camera_task` -> `camera_main`: encoder self-test + benchmark, LDO, sensor, binds
-  `on_dma`/`on_csi_error` (bound on core 1 = routed to core 1), `configure_sensor` +
-  `start_receiver` + stream, then the slice loop: `wait_ready` (SLICE_WAKER, 50 ms timeout ->
-  `restart_receiver`, READY renumbered to a multiple of `RESTART_ALIGN`). Slice n -> ring slot
-  n % SLOTS, frame n / slices_per_frame.
+- Core 1 `camera_task` -> `camera_main`: rectangle encoder self-test, kernel cycles, benchmarks
+  (the other bin choice first, dropped: both do not fit), LDO, sensor, binds `on_dma`/`on_csi_error`
+  (bound on core 1 = routed to core 1), `configure_sensor` + `start_receiver` + stream, then the
+  slice loop: `wait_ready` (SLICE_WAKER, 50 ms timeout -> `restart_receiver`, READY renumbered to a
+  multiple of `RESTART_ALIGN`). Slice n -> ring slot n % SLOTS, frame n / slices_per_frame.
+  `FrameState`: `start` (position changes, re-plan), `process` (push rows, consume completed
+  rectangles: histogram, preview), `finish`.
+- `rects.rs`: `Rect`, `RectEncoder` (layers per bin, per-segment plan, double-buffered per-rect
+  outputs, `is_done`, `last`, `set_position`), parameters (companding, stretch, flat gain folded
+  into OFF/SC), scalar reference, set generators `band_cover` (minisumo) and `column_bands` (line
+  follower), `kernel_cycles`. Kernels in `asm/ring_pie.S` (names kept from the ring encoder).
+- `ring.rs`: only the lens/robot model now (`RingGeometry`, `Occluder`, `scan_row`).
 - `sensor.rs`: `set_mode_binned(w, h, x_shift, y_shift)` on the 648x408 binned image (offsets in
   binned px); the vertical crop also shrinks the array window (needed to raise the frame rate).
-- Config consts at the top of main.rs: WIDTH/HEIGHT/X_SHIFT/Y_SHIFT, HTS 728, VTS (default 700 =
-  157 fps minisumo), SLICE_ROWS 16, SLOTS 16, switches `SWEEP`, `TEST_STALL_AT_REPORT`.
+- Config consts at the top of main.rs: `ROBOT` (Minisumo 448x400 VTS 800 = 137 fps / LineFollower
+  448x208 VTS 279 = 392 fps) selects HEIGHT/VTS/rect set; `BAND_ROWS`, `BIN2_BELOW_DEG`, `LF_*`,
+  `HEAD_SWEEP`; HTS 728, SLICE_ROWS 16, SLOTS 16; switches `SWEEP`, `TEST_STALL_AT_REPORT`.
 - Minimum blanking: ~30 lines (VTS >= height + 30) at any height; HTS < 728 never streams.
+- Rect constraints: x multiple of 8*bin, w of 8, y of bin; x/bin >= 8, x/bin + w + 8 <= W/bin,
+  y/bin >= 2, y/bin + h + 2 <= H/bin. Rolling H buffer slot for encoding layer row v-2 after
+  filtering row v starts at (v - 4) % 5.
 
 ## Spikes (separate binaries: `scratchpad/run.sh <bin> <log> [seconds]`)
 - `spike_psram`: esp-hal PSRAM driver on rev v1.3 (needs `mpll_clk: Some(MpllClkConfig::_400)` and
@@ -38,7 +50,8 @@ being built step by step (plan and results in README.md: read it first). Steps 1
 ---
 
 (Below: the no-hardware-binning CLAUDE.md. Its program structure is superseded by the section
-above; camera.rs/ring.rs notes and the traps still apply. probe.rs was removed.)
+above (the ring encoder, `ring.rs` encoder parts and probe.rs are gone); camera.rs notes and the
+traps still apply.)
 
 # OV9281 full resolution "racing the beam" (ESP32-P4 rev v1.3, bare metal, esp-hal)
 

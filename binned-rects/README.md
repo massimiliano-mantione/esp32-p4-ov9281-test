@@ -127,7 +127,7 @@ So the sensor needs at least ~30 lines of blanking, at any height.
 |---|---|---|---|---|
 | 448x400, 471 | 232.7 | >100% | every other frame torn | encoder 4.8 ms/frame (27 cycles/px); with a preview requested, processing fell to 0 fps |
 | 448x400, 650 | 169 | 88% | 0 | lag max 10-13 of 15 slices |
-| 448x400, 700 (**default**) | 156.7 | 82% | 0 | lag max 10; preview at report 10 costs ~1 ms of latency, no drops |
+| 448x400, 700 (step-3 default) | 156.7 | 82% | 0 | lag max 10; preview at report 10 costs ~1 ms of latency, no drops |
 | 448x208, 279 | 391.9 | 95% | 0 | lag max 4; frame latency 0.61 ms |
 
 The processing work per frame is:
@@ -145,10 +145,114 @@ Stall watchdog (`TEST_STALL_AT_REPORT`): the receiver was stopped once. The came
 restarted it after 50 ms, losing 1 frame, and the next second was back to 157 fps.
 
 Choices and open points:
-- **Minisumo default: 448x400 at VTS 700, 157 fps.** That leaves ~18% of core 1 for edge
+- **Step-3 minisumo default: 448x400 at VTS 700, 157 fps** (step 4: VTS 800). That leaves ~18% of core 1 for edge
   detection; the rectangle encoder of step 4 (fewer pixels) should leave more.
 - The 208-row line-follower window reaches 392 fps, but at 95% load. That load must come down,
   with fewer pixels (rectangles), a cheaper encoder or a lower rate, before edge detection fits.
 - **Known weakness:** when processing is overloaded, extra work per frame (the preview copy)
   stops every frame from completing. A real overload policy (skip whole frames on purpose) comes
   with the capture modes of step 5.
+
+## 4. Rectangle encoder (`src/rects.rs`)
+
+The output of a frame is now a set of rectangles (`Rect { x, y, w, h, bin }`).
+- **Rectangle shape and constraints:**
+  - each rectangle covers window pixels x .. x + bin·w, y .. y + bin·h;
+  - its output is a w x h image of the same 16 bpp dx/dy/gray pixels as before;
+  - x must be a multiple of 8·bin, w of 8 and y of bin;
+  - the 5x5 filter's reach and the lanes the kernels read must stay inside the window: 8 columns
+    and 2 rows at the rectangle's bin;
+  - overlaps are allowed.
+- **Layers:**
+  - each bin factor used gets its own layer: the window binned by it, with its own filter buffer
+    (a rolling 5-row buffer over the layer's whole width);
+  - per row, the layer bins and filters only the union of the columns of its rectangles within 2
+    rows, then encodes row v − 2 of every rectangle containing it.
+- **Completion:** a rectangle is complete as soon as its last row is encoded (`is_done`), while
+  the rest of the frame is still arriving. The pipeline already consumes rectangles then: the
+  histogram for the gray stretch and the preview.
+- **Double-buffered outputs:**
+  - each rectangle has two output buffers;
+  - the last complete frame (`last(i)`, with its own layout) stays intact while the next is
+    encoded;
+  - an incomplete frame is overwritten.
+- **Moving rectangles:**
+  - `set_position(i, x, y)` takes effect at the next frame start (sizes and bins are fixed);
+  - the per-row work is then re-planned.
+- **Planning:**
+  - the plan is computed once per segment between rectangle start and end rows, not per row;
+  - the first, per-row version took 2.5–3.9 ms; per segment it takes 0.24–0.35 ms for the minisumo
+    set and 0.03 ms for the line-follower bands.
+- **Gain:**
+  - the gain is flat, folded into the gray offset and scale;
+  - the per-pixel gain map of the ring encoder is gone;
+  - removing that stage from the kernel (8 instructions and 2 shift-register writes per block)
+    took the encode kernel from 131 to 120 cycles per 8 pixels.
+- **Self-test:** the PIE output is compared with the scalar reference.
+  - The synthetic frames are 192x96, pushed in 16-row slices.
+  - The 7 rectangles include bin 1 and bin 2 ones at all four window limits, nested overlaps and an
+    8-px-wide one.
+  - There are 3 pixel patterns, each with its own gain, stretch and companding settings.
+  - Each rectangle is checked as soon as it reports complete.
+  - A second frame moves 3 rectangles, and frame 0's outputs are checked to be byte-identical
+    halfway through frame 1.
+  - Result: all match. The first run found the wrong rolling-buffer slot (dy had the wrong sign).
+
+### Rectangle sets
+- **Minisumo:** `band_cover` covers the ring (lens and shadow model) with 16-row bands.
+  - In each band, the runs of 8-column blocks that hold ring pixels become rectangles.
+  - With `BIN2_BELOW_DEG`, blocks whose ring pixels are all nearer than that angle from the
+    vertical are encoded at bin 2, in pairs of blocks.
+  - Generating the set takes 0.2 s at start-up.
+- **Line follower:** `column_bands` makes `LF_BANDS` = 6 bands, `LF_WIDTH` = 192 px wide (about 90°)
+  over the 208-row window.
+  - `HEAD_SWEEP` (a test) moves them 8 px every frame, back and forth across the window.
+
+Covers of the 59,744-pixel ring (448x400; computed, and the first two confirmed on the board):
+
+| bands | bin 2 below | rectangles | output px | of which bin 2 | memory (2 buffers) |
+|---|---|---|---|---|---|
+| 16 rows | — | 39 | 73,536 (1.23x the ring) | 0 | 287 KB |
+| 16 rows | 70° (**default**) | 59 | 64,704 | 2,944 | 253 KB |
+| 16 rows | 75° | 71 | 58,944 | 4,864 | 230 KB |
+| 8 rows | — | 80 | 67,648 (1.13x) | 0 | 264 KB |
+| 8 rows | 70° | 118 | 58,816 | 2,944 | 230 KB |
+| 32 rows | — | 19 | 83,616 (1.40x) | 0 | 327 KB |
+
+- **Bin 2 saves less than expected.** Most of the oversampled near floor is under the robot's
+  shadow: only the front blade area (45–70°) and the inner edge of the sides are left. Bin 2 below
+  70° saves 12% of the pixels.
+- **Heap:** the minisumo encoder takes 308 KB of internal heap, with 129 KB left free. Everything
+  is allocated per rectangle, so the three heap regions are no problem.
+
+### Cost
+
+Kernels on cache-hot buffers, in cycles per 8 output pixels: bin 1: 8.3, bin 2: 16.9, horizontal
+pass: 43.7, encode: 120.1.
+- The encode kernel is compute-bound: about 77 instructions in ~120 cycles.
+
+Whole frames (benchmark, before streaming):
+
+| set | px | us per frame | cycles per px |
+|---|---|---|---|
+| ring encoder of step 3 (448x400) | 63,728 | 4,800 | 27.1 |
+| minisumo, all bin 1 | 73,536 | 5,211 | 25.5 |
+| minisumo, bin 2 below 70° | 64,704 | 4,948 | 27.5 |
+| line follower, 6 x 192 x 34 at bin 1 | 39,168 | 2,687 | 24.7 |
+| line follower, 6 x 96 x 16 at bin 2 | 9,216 | 793 | 31.0 |
+
+Streaming (core-1 load, including the histogram and the preview every 10 s):
+
+| set, window, VTS | fps | load | dropped frames |
+|---|---|---|---|
+| minisumo bin 2 < 70°, 448x400, 700 | 156.6 | 86.5% | 0 (lag max 10 of 15) |
+| **minisumo bin 2 < 70°, 448x400, 800 (default)** | **137.0** | **75.8%** | **0** |
+| line follower bin 1, 448x208, 279 | 391.9 | 97.9% | ~40% torn |
+| **line follower bin 2, 448x208, 279, re-planned every frame** | **392.0** | **35.3%** | **0** (frame start 32 µs) |
+
+- **Minisumo:** 137 fps leaves ~24% of core 1 (1.7 ms per frame) for edge detection. 157 fps
+  leaves 13%.
+- **Line follower:** bin 1 needs ≤ ~300 fps. Bin 2 runs at 392 fps with two thirds of core 1 free.
+- **Preview:** sampling only the rows that fall in each rectangle and slice made the preview cheap.
+  The step-3 weakness (an overloaded frame with extra preview work never completes) remains for
+  overloaded settings only.

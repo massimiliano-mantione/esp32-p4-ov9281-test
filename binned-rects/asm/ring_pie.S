@@ -1,8 +1,8 @@
 // Ring encoder kernels, with the ESP32-P4 PIE (128-bit SIMD) instructions.
-// See src/ring.rs for the data layout, the arithmetic and the scalar reference (`reference_pixel`)
+// See src/rects.rs for the data layout, the arithmetic and the scalar reference (`reference_pixel`)
 // that these kernels must match exactly.
 //
-// Instruction semantics relied upon (measured on the chip, see the PIE notes in src/ring.rs):
+// Instruction semantics relied upon (measured on the chip, see ../no-hardware-binning):
 //   esp.vldext.u8.ip qa, qb    16 bytes -> 16 u16 lanes (qa: bytes 0..7, qb: bytes 8..15)
 //   esp.src.q qd, qa, qb       16 bytes at offset SAR_BYTE (esp.movx.w.sar.bytes) of qa:qb
 //   esp.vmul.s16 qd, qa, qb    (qa * qb) >> SAR (esp.movx.w.sar), arithmetic
@@ -141,14 +141,14 @@ ring_hpass_row:
     .size ring_hpass_row, . - ring_hpass_row
 
 // ---------------------------------------------------------------------------------------------
-// void ring_encode_span(const int16_t *h, uint16_t *out, const uint8_t *gain, const int16_t *params,
-//                       uint32_t n8);
+// void ring_encode_span(const int16_t *h, uint16_t *out, const int16_t *params, uint32_t n8);
 // Encodes n8 x 8 output pixels of one row. h: the H buffer block of the first 8 lanes, at the slot
-// of the row 2 above (rows v-2..v+2 follow, 48 bytes apart). gain: u8 per pixel (64 = 1.0).
-// params (int16): K, C1, C2, K, C1, C2, OFF, SC, 1024 (see `KernelParams` in src/ring.rs).
+// of the row 2 above (rows v-2..v+2 follow, 48 bytes apart).
+// params (int16): K, C1, C2, K, C1, C2, OFF, SC, 1024 (see `KernelParams` in src/rects.rs; the flat
+// gain is folded into OFF and SC).
 //   dx = [1 4 6 4 1]^T hd,  dy = [-1 -2 0 2 1]^T hs,  s = [1 2 1]^T hg
 //   q(d) = sign(d) * min(31, (min(|d|, K) * C1 >> 12) + ((|d| - min(|d|, K)) * C2 >> 12))
-//   gray = clamp(((s * gain >> 6) - OFF) * SC >> 12, 0, 15)
+//   gray = clamp((s - OFF) * SC >> 12, 0, 15)
 //   out = (4 q(dx) + gray / 4) as u8  |  (4 q(dy) + gray % 4) as u8 << 8
     .global ring_encode_span
     .type ring_encode_span, @function
@@ -157,7 +157,8 @@ ring_encode_span:
     addi    sp, sp, -16
     sw      s0, 12(sp)
     sw      s1, 8(sp)
-    mv      t1, a4                  // blocks
+    mv      t1, a3                  // blocks
+    mv      a3, a2                  // params
     li      a4, 15
     li      s0, 0
     li      s1, 31
@@ -222,14 +223,6 @@ ring_encode_span:
     addi    a3, a3, 6               // -> OFF (params[6])
 
     // gray
-    esp.zero.q      q7
-    esp.vld.l.64.ip q6, a2, 8       // 8 gains
-    esp.vzip.8      q6, q7          // -> u16 lanes
-    li      a5, 6
-    esp.movx.w.sar a5
-    esp.vmul.s16    q4, q4, q6      // s * gain >> 6
-    li      a5, 12
-    esp.movx.w.sar a5
     esp.vldbc.16.ip q6, a3, 2       // OFF
     esp.vsub.s16    q4, q4, q6
     esp.vldbc.16.ip q6, a3, 2       // SC
