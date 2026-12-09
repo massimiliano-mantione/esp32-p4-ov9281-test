@@ -6,13 +6,13 @@
 
 [alias]
 c3 = ["build", "-p", "c3-sw", "--release", "--target", "riscv32imc-unknown-none-elf",
-      "-Zbuild-std=core"]
+      "-Zbuild-std=core,alloc"]
 p4 = ["build", "-p", "p4-sw", "--release", "--target", "riscv32imafc-unknown-none-elf",
       "-Zbuild-std=core", "--config", "env.ESP_HAL_CONFIG_MIN_CHIP_REVISION='100'"]
 # First flash over USB with espflash (rollback bootloader, partition table, otadata erased),
 # then the monitor. Later updates: `target/release/uploader <c3|p4> ota <elf>`.
 c3-flash = ["run", "-p", "c3-sw", "--release", "--target", "riscv32imc-unknown-none-elf",
-            "-Zbuild-std=core"]
+            "-Zbuild-std=core,alloc"]
 p4-flash = ["run", "-p", "p4-sw", "--release", "--target", "riscv32imafc-unknown-none-elf",
             "-Zbuild-std=core", "--config", "env.ESP_HAL_CONFIG_MIN_CHIP_REVISION='100'"]
 

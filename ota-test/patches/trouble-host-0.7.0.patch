@@ -1,0 +1,93 @@
+--- a/src/lib.rs
++++ b/src/lib.rs
+@@ -24,7 +24,8 @@
+ use crate::connection_manager::ConnectionStorage;
+ #[cfg(feature = "security")]
+ pub use crate::security_manager::{
+-    BondInformation, IdentityResolvingKey, LongTermKey, OobData, Reason as PairingFailedReason,
++    set_fixed_pass_key, BondInformation, IdentityResolvingKey, LongTermKey, OobData,
++    Reason as PairingFailedReason,
+ };
+ pub use crate::types::capabilities::IoCapabilities;
+ 
+--- a/src/security_manager/mod.rs
++++ b/src/security_manager/mod.rs
+@@ -26,6 +26,30 @@
+ use types::Command;
+ pub use types::{PassKey, Reason};
+ 
++/// Fixed pass key (ota-test patch): `u32::MAX` = none (random, the upstream behaviour).
++static FIXED_PASS_KEY: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(u32::MAX);
++
++/// Use `pass_key` (0..=999999) instead of a random one whenever this device displays the pass
++/// key (pass key entry, e.g. IO capabilities `DisplayOnly`): a device without a display can then
++/// be paired with a pin known in advance. `None` restores random pass keys.
++///
++/// ota-test patch, not upstream. A fixed pass key is weaker than a random one: someone who
++/// records one pairing can recover it.
++pub fn set_fixed_pass_key(pass_key: Option<u32>) {
++    let v = match pass_key {
++        Some(k) if k <= 999_999 => k,
++        _ => u32::MAX,
++    };
++    FIXED_PASS_KEY.store(v, core::sync::atomic::Ordering::Relaxed);
++}
++
++pub(crate) fn fixed_pass_key() -> Option<u32> {
++    match FIXED_PASS_KEY.load(core::sync::atomic::Ordering::Relaxed) {
++        u32::MAX => None,
++        k => Some(k),
++    }
++}
++
+ use crate::connection::SecurityLevel;
+ use crate::connection_manager::{ConnectionManager, ConnectionStorage};
+ use crate::pdu::Pdu;
+--- a/src/security_manager/pairing/central.rs
++++ b/src/security_manager/pairing/central.rs
+@@ -456,7 +456,8 @@
+             }
+             PairingMethod::PassKeyEntry { central, .. } => {
+                 if central == PassKeyEntryAction::Display {
+-                    phase_data.local_secret_ra = rng.sample(rand::distributions::Uniform::new_inclusive(0, 999999));
++                    phase_data.local_secret_ra = crate::security_manager::fixed_pass_key().map(u128::from)
++                        .unwrap_or_else(|| rng.sample(rand::distributions::Uniform::new_inclusive(0, 999999)));
+                     phase_data.peer_secret_rb = phase_data.local_secret_ra;
+                     ops.try_send_connection_event(ConnectionEvent::PassKeyDisplay(PassKey(
+                         phase_data.local_secret_ra as u32,
+--- a/src/security_manager/pairing/legacy_central.rs
++++ b/src/security_manager/pairing/legacy_central.rs
+@@ -384,7 +384,8 @@
+             }
+             PairingMethod::PassKeyEntry { central, .. } => {
+                 if central == PassKeyEntryAction::Display {
+-                    let tk = rng.sample(rand::distributions::Uniform::new_inclusive(0u32, 999999)) as u128;
++                    let tk = crate::security_manager::fixed_pass_key()
++                        .unwrap_or_else(|| rng.sample(rand::distributions::Uniform::new_inclusive(0u32, 999999))) as u128;
+                     ops.try_send_connection_event(ConnectionEvent::PassKeyDisplay(PassKey(tk as u32)))?;
+                     let mut confirm_data = ConfirmPhaseData {
+                         tk,
+--- a/src/security_manager/pairing/legacy_peripheral.rs
++++ b/src/security_manager/pairing/legacy_peripheral.rs
+@@ -469,7 +469,8 @@
+             }
+             PairingMethod::PassKeyEntry { peripheral, .. } => {
+                 if peripheral == PassKeyEntryAction::Display {
+-                    let tk = rng.sample(rand::distributions::Uniform::new_inclusive(0u32, 999999)) as u128;
++                    let tk = crate::security_manager::fixed_pass_key()
++                        .unwrap_or_else(|| rng.sample(rand::distributions::Uniform::new_inclusive(0u32, 999999))) as u128;
+                     ops.try_send_connection_event(ConnectionEvent::PassKeyDisplay(PassKey(tk as u32)))?;
+                     Ok(Self::WaitingPairingConfirm(ConfirmPhaseData {
+                         tk,
+--- a/src/security_manager/pairing/peripheral.rs
++++ b/src/security_manager/pairing/peripheral.rs
+@@ -306,7 +306,8 @@
+             }
+             PairingMethod::PassKeyEntry { peripheral, .. } => {
+                 if peripheral == PassKeyEntryAction::Display {
+-                    phase_data.local_secret_rb = rng.sample(rand::distributions::Uniform::new_inclusive(0, 999999));
++                    phase_data.local_secret_rb = crate::security_manager::fixed_pass_key().map(u128::from)
++                        .unwrap_or_else(|| rng.sample(rand::distributions::Uniform::new_inclusive(0, 999999)));
+                     phase_data.peer_secret_ra = phase_data.local_secret_rb;
+                     ops.try_send_connection_event(ConnectionEvent::PassKeyDisplay(PassKey(
+                         phase_data.local_secret_rb as u32,

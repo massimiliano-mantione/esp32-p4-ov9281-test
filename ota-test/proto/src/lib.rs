@@ -135,6 +135,12 @@ pub mod p4 {
         Ota(OtaReply<'a>),
         /// Free text: periodic status, replies to commands, errors.
         Notification(&'a str),
+        /// Show a full frame on the C3's screen (see [display](crate::display)). The C3 draws
+        /// it and does not relay it to the host.
+        Display(&'a [u8]),
+        /// Show a short text on the C3's screen (see [display](crate::display)); not relayed to
+        /// the host either.
+        Print(&'a str),
     }
 
     #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -144,6 +150,39 @@ pub mod p4 {
         /// Replied to with a notification describing the firmware (version, running slot, OTA
         /// state).
         Info,
+    }
+}
+
+pub mod display {
+    //! The C3's screen: 72 x 40 pixels, monochrome (SSD1306 on I2C).
+    //!
+    //! A frame ([c3::Command::Display](crate::c3::Command::Display),
+    //! [p4::FromP4::Display](crate::p4::FromP4::Display)) is [FRAME_BYTES] bytes: [HEIGHT] rows
+    //! from the top, each [ROW_BYTES] bytes from the left, most significant bit = leftmost
+    //! pixel, 1 = lit. This is embedded-graphics' `ImageRaw<BinaryColor>` layout (and PBM's
+    //! `P4` raster). Frames of another length are refused.
+    //!
+    //! A text ([c3::Command::Print](crate::c3::Command::Print),
+    //! [p4::FromP4::Print](crate::p4::FromP4::Print)) replaces the screen with up to
+    //! [PRINT_MAX] bytes of text, wrapped at word boundaries and at `\n`, in the largest
+    //! font it fits: 2 lines of 7 characters, 3 of 10, or 5 of 14 (then cut).
+
+    pub const WIDTH: usize = 72;
+    pub const HEIGHT: usize = 40;
+    pub const ROW_BYTES: usize = WIDTH.div_ceil(8);
+    pub const FRAME_BYTES: usize = ROW_BYTES * HEIGHT;
+    pub const PRINT_MAX: usize = 96;
+
+    /// Sets pixel (`x`, `y`) of `frame` (no-op outside the screen).
+    pub fn set_pixel(frame: &mut [u8; FRAME_BYTES], x: usize, y: usize, on: bool) {
+        if x < WIDTH && y < HEIGHT {
+            let (i, bit) = (y * ROW_BYTES + x / 8, 0x80 >> (x % 8));
+            if on {
+                frame[i] |= bit;
+            } else {
+                frame[i] &= !bit;
+            }
+        }
     }
 }
 
@@ -161,7 +200,8 @@ pub mod c3 {
     pub enum ToC3<'a> {
         #[serde(borrow)]
         Ota(OtaRequest<'a>),
-        Command(Command),
+        #[serde(borrow)]
+        Command(Command<'a>),
         /// Forwarded to the P4.
         #[serde(borrow)]
         P4(ToP4<'a>),
@@ -180,12 +220,17 @@ pub mod c3 {
     }
 
     #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-    pub enum Command {
+    pub enum Command<'a> {
         /// Replied to with the notification "pong".
         Ping,
         /// Replied to with a notification describing the firmware (version, running slot, OTA
         /// state).
         Info,
+        /// Show a full frame on the screen (see [display](crate::display)). No reply, unless
+        /// the frame is refused.
+        Display(&'a [u8]),
+        /// Show a short text on the screen (see [display](crate::display)). No reply.
+        Print(&'a str),
     }
 }
 
@@ -341,6 +386,26 @@ mod tests {
         });
         assert_eq!(roundtrip(&m, &mut wire), m);
         let m = ToC3::Command(c3::Command::Info);
+        assert_eq!(roundtrip(&m, &mut wire), m);
+        let m = ToC3::Command(c3::Command::Print("hello\nworld"));
+        assert_eq!(roundtrip(&m, &mut wire), m);
+        let m = FromP4::Print("p4 says hi");
+        assert_eq!(roundtrip(&m, &mut wire), m);
+    }
+
+    #[test]
+    fn display_frames() {
+        let mut frame = [0u8; display::FRAME_BYTES];
+        display::set_pixel(&mut frame, 0, 0, true);
+        display::set_pixel(&mut frame, 71, 39, true);
+        display::set_pixel(&mut frame, 72, 0, true); // outside: ignored
+        assert_eq!(frame[0], 0x80);
+        assert_eq!(frame[display::FRAME_BYTES - 1], 0x01);
+        assert_eq!(frame.iter().filter(|&&b| b != 0).count(), 2);
+        let mut wire = [0u8; MAX_FRAME + 1];
+        let m = ToC3::Command(c3::Command::Display(&frame));
+        assert_eq!(roundtrip(&m, &mut wire), m);
+        let m = FromP4::Display(&frame);
         assert_eq!(roundtrip(&m, &mut wire), m);
     }
 

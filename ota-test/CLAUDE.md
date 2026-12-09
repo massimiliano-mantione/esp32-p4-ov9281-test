@@ -13,6 +13,9 @@ uses the patched esp-hal of ../plain-esp32-hal (its README lists the rev < v3 tr
   --erase-parts otadata ../target/riscv32imafc-unknown-none-elf/release/p4-sw` (C3: ACM1,
   bootloader-esp32c3.bin, target/riscv32imc-unknown-none-elf). After that, update with
   `target/release/uploader <c3|p4> ota <elf>`, and watch with `uploader <board> monitor --seconds N`.
+- The C3 needs `c3-sw/secrets.rs` (gitignored; template `secrets.rs.example`; ../secrets.txt
+  has the values). The C3 is built with `-Zbuild-std=core,alloc` (esp-radio needs alloc).
+  The C3 (riscv32imc) has no atomic read-modify-write: use load/store, not `fetch_add`/`swap`.
 - Ports: C3 = USB-Serial-JTAG 303a:1001, P4 = CH343 1a86:55d3 (ACM numbers follow plug order).
 - `proto::P4_BAUD` is shared by the P4 UART0, the C3 UART1 and the uploader: change it, then
   rebuild and reflash all three.

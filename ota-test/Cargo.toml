@@ -28,3 +28,5 @@ debug = 2
 esp-hal = { path = "vendor/esp-hal-1.2.3" }
 esp-sync = { path = "vendor/esp-sync-0.3.0" }
 esp-rom-sys = { path = "vendor/esp-rom-sys-0.1.5" }
+# Fixed BLE pass key for pin pairing on the C3 (`trouble_host::set_fixed_pass_key`).
+trouble-host = { path = "vendor/trouble-host-0.7.0" }

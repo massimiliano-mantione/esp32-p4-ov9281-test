@@ -4,3 +4,4 @@
 /bootloader/build-*
 /bootloader/idf-project/sdkconfig*
 !/bootloader/idf-project/sdkconfig.defaults*
+/c3-sw/secrets.rs

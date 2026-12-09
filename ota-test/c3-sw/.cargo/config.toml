@@ -9,4 +9,4 @@ target = "riscv32imc-unknown-none-elf"
 runner = "espflash flash --monitor --bootloader ../bootloader/bootloader-esp32c3.bin --partition-table ../partitions.csv --erase-parts otadata"
 
 [unstable]
-build-std = ["core"]
+build-std = ["core", "alloc"]  # alloc: WiFi / BLE (esp-radio)

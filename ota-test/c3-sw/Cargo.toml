@@ -2,7 +2,7 @@
 name = "c3-sw"
 version = "0.1.0"
 edition = "2021"
-description = "ESP32-C3 firmware: host link (USB serial), OTA, gateway to the P4 (UART1)"
+description = "ESP32-C3 firmware: host links (USB serial, WiFi TCP, BLE NUS), OTA, gateway to the P4 (UART1)"
 
 [[bin]]
 name = "c3-sw"
@@ -15,12 +15,23 @@ bench = false
 proto = { workspace = true }
 fw-ota = { path = "../fw-ota", features = ["esp32c3"] }
 esp-hal = { version = "1.2.3", features = ["esp32c3", "unstable"] }
-esp-rtos = { version = "0.4", features = ["esp32c3", "embassy"] }
+esp-rtos = { version = "0.4", features = ["esp32c3", "embassy", "esp-radio", "esp-alloc"] }
 esp-bootloader-esp-idf = { version = "0.6", features = ["esp32c3"] }
 esp-storage = { version = "0.10", features = ["esp32c3"] }
 esp-println = { version = "0.18", default-features = false, features = ["esp32c3", "jtag-serial", "critical-section"] }
 embassy-executor = { version = "0.10" }
 embassy-time = { version = "0.5" }
-embassy-sync = { version = "0.7" }
+embassy-sync = { version = "0.8" }
 embedded-io-async = "0.7"
+embedded-io = "0.7"
 static_cell = "2"
+esp-radio = { version = "=1.0.0-beta.1", features = ["esp32c3", "wifi", "ble", "coex", "unstable"] }
+esp-alloc = { version = "0.11", features = ["esp32c3"] }
+embassy-net = { version = "0.9", features = ["tcp", "dhcpv4", "dhcpv4-hostname", "medium-ethernet"] }
+trouble-host = { version = "0.7", features = ["security"] }
+bt-hci = "0.9"
+heapless = "0.9"
+embassy-futures = "0.1"
+ssd1306 = { version = "0.10", features = ["async"] }
+embedded-graphics = "0.8"
+u8g2-fonts = "0.9"
