@@ -1,0 +1,12 @@
+# Used when building from this directory; the rustflags (linker script) live in
+# ../.cargo/config.toml, which cargo also reads from here. From the workspace root: `cargo c3`.
+[build]
+target = "riscv32imc-unknown-none-elf"
+
+[target.riscv32imc-unknown-none-elf]
+# Rollback-enabled bootloader (../bootloader/build.sh), two-slot partition table; the OTA data is
+# erased so that the freshly flashed ota_0 is the one that boots.
+runner = "espflash flash --monitor --bootloader ../bootloader/bootloader-esp32c3.bin --partition-table ../partitions.csv --erase-parts otadata"
+
+[unstable]
+build-std = ["core"]

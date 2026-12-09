@@ -1,0 +1,9 @@
+# App rollback: the bootloader turns a freshly activated OTA slot (state NEW) into PENDING_VERIFY
+# on its first boot; if the app does not mark itself VALID before the next reset, the slot is
+# marked ABORTED and the previous app boots again.
+CONFIG_BOOTLOADER_APP_ROLLBACK_ENABLE=y
+CONFIG_PARTITION_TABLE_TWO_OTA=y
+CONFIG_ESPTOOLPY_FLASHMODE_DIO=y
+CONFIG_ESPTOOLPY_FLASHFREQ_80M=y
+# espflash rewrites the flash size/mode/frequency in the image header when it flashes.
+CONFIG_ESPTOOLPY_FLASHSIZE_4MB=y

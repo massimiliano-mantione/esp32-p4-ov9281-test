@@ -1,0 +1,13 @@
+[package]
+name = "proto"
+version = "0.1.0"
+edition = "2021"
+description = "Host <-> C3 <-> P4 packet protocol: message types, framing (postcard + COBS)"
+
+[dependencies]
+serde = { workspace = true }
+postcard = { workspace = true }
+crc = { workspace = true }
+
+[lib]
+test = true

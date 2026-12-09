@@ -1,0 +1,35 @@
+# Workspace-root config. A plain `cargo build` here builds the host crates (proto, uploader);
+# the firmwares are built with the aliases below, which pick their target, build-std and env
+# (cargo reads .cargo/config.toml from the current directory, not from the `-p` package's).
+# Building from c3-sw/ or p4-sw/ also works: their own config adds the target and env, and the
+# target-keyed sections below apply there too.
+
+[alias]
+c3 = ["build", "-p", "c3-sw", "--release", "--target", "riscv32imc-unknown-none-elf",
+      "-Zbuild-std=core"]
+p4 = ["build", "-p", "p4-sw", "--release", "--target", "riscv32imafc-unknown-none-elf",
+      "-Zbuild-std=core", "--config", "env.ESP_HAL_CONFIG_MIN_CHIP_REVISION='100'"]
+# First flash over USB with espflash (rollback bootloader, partition table, otadata erased),
+# then the monitor. Later updates: `target/release/uploader <c3|p4> ota <elf>`.
+c3-flash = ["run", "-p", "c3-sw", "--release", "--target", "riscv32imc-unknown-none-elf",
+            "-Zbuild-std=core"]
+p4-flash = ["run", "-p", "p4-sw", "--release", "--target", "riscv32imafc-unknown-none-elf",
+            "-Zbuild-std=core", "--config", "env.ESP_HAL_CONFIG_MIN_CHIP_REVISION='100'"]
+
+# Keep rustflags only here: cargo concatenates arrays from all config files it reads, so a copy
+# in c3-sw/ or p4-sw/ would pass the linker script twice.
+[target.riscv32imc-unknown-none-elf]
+# Runner arguments are relative to the current directory (c3-sw/.cargo/config.toml overrides it).
+runner = "espflash flash --monitor --bootloader bootloader/bootloader-esp32c3.bin --partition-table partitions.csv --erase-parts otadata"
+rustflags = [
+  "-C", "link-arg=-Tlinkall.x",
+  "-C", "force-frame-pointers",
+]
+
+[target.riscv32imafc-unknown-none-elf]
+runner = "espflash flash --monitor --bootloader bootloader/bootloader-esp32p4.bin --partition-table partitions.csv --erase-parts otadata"
+rustflags = [
+  # ld/p4v1.x: esp-hal's linkall.x with the rev < v3 memory map (from ../no-hardware-binning).
+  "-C", "link-arg=-Tp4v1.x",
+  "-C", "force-frame-pointers",
+]

@@ -1,0 +1,26 @@
+[package]
+name = "c3-sw"
+version = "0.1.0"
+edition = "2021"
+description = "ESP32-C3 firmware: host link (USB serial), OTA, gateway to the P4 (UART1)"
+
+[[bin]]
+name = "c3-sw"
+path = "src/main.rs"
+harness = false
+test = false
+bench = false
+
+[dependencies]
+proto = { workspace = true }
+fw-ota = { path = "../fw-ota", features = ["esp32c3"] }
+esp-hal = { version = "1.2.3", features = ["esp32c3", "unstable"] }
+esp-rtos = { version = "0.4", features = ["esp32c3", "embassy"] }
+esp-bootloader-esp-idf = { version = "0.6", features = ["esp32c3"] }
+esp-storage = { version = "0.10", features = ["esp32c3"] }
+esp-println = { version = "0.18", default-features = false, features = ["esp32c3", "jtag-serial", "critical-section"] }
+embassy-executor = { version = "0.10" }
+embassy-time = { version = "0.5" }
+embassy-sync = { version = "0.7" }
+embedded-io-async = "0.7"
+static_cell = "2"

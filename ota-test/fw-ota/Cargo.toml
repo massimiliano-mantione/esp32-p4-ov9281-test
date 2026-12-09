@@ -1,0 +1,15 @@
+[package]
+name = "fw-ota"
+version = "0.1.0"
+edition = "2021"
+description = "Firmware side of the OTA protocol (proto::ota), shared by c3-sw and p4-sw"
+
+[dependencies]
+proto = { workspace = true }
+esp-bootloader-esp-idf = { version = "0.6" }
+esp-storage = { version = "0.10" }
+esp-hal = { version = "1.2.3", features = ["unstable"] }
+
+[features]
+esp32c3 = ["esp-bootloader-esp-idf/esp32c3", "esp-storage/esp32c3", "esp-hal/esp32c3"]
+esp32p4 = ["esp-bootloader-esp-idf/esp32p4", "esp-storage/esp32p4", "esp-hal/esp32p4"]

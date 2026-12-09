@@ -1,0 +1,4 @@
+# The board's ESP32-P4 is a rev v1.3: rev < v3 memory map and code (see ../../../plain-esp32-hal).
+CONFIG_ESP32P4_SELECTS_REV_LESS_V3=y
+CONFIG_ESP32P4_REV_MIN_100=y
+CONFIG_CACHE_L2_CACHE_128KB=y

@@ -1,0 +1,6 @@
+/target
+/vendor
+/scratchpad
+/bootloader/build-*
+/bootloader/idf-project/sdkconfig*
+!/bootloader/idf-project/sdkconfig.defaults*

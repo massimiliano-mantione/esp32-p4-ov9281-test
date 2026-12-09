@@ -1,0 +1,25 @@
+[package]
+name = "p4-sw"
+version = "0.1.0"
+edition = "2021"
+description = "ESP32-P4 (rev v1.3) firmware: protocol on UART0, OTA, notifications"
+
+[[bin]]
+name = "p4-sw"
+path = "src/main.rs"
+harness = false
+test = false
+bench = false
+
+[dependencies]
+proto = { workspace = true }
+fw-ota = { path = "../fw-ota", features = ["esp32p4"] }
+esp-hal = { version = "1.2.3", features = ["esp32p4", "unstable"] }
+esp-rtos = { version = "0.4", features = ["esp32p4", "embassy"] }
+esp-bootloader-esp-idf = { version = "0.6", features = ["esp32p4"] }
+esp-storage = { version = "0.10", features = ["esp32p4"] }
+embassy-executor = { version = "0.10" }
+embassy-time = { version = "0.5" }
+embassy-sync = { version = "0.7" }
+embedded-io-async = "0.7"
+static_cell = "2"
