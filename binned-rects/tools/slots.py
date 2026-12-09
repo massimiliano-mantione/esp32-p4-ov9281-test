@@ -5,6 +5,9 @@ the sensor noise.
 
     tools/slots.py extract <log> <dir>     # slots -> <dir>/c<capture>_<index>.npz
     tools/slots.py analyze <dir>           # images (PNG), reference check, noise -> <dir>/report.md
+    tools/slots.py edges <dir> [--param name=value ...]
+                                           # run src/edges.rs (tools/edges-host) on the processed
+                                           # slots -> <dir>/edges/*.png, edges.txt
 
 Needs numpy and Pillow.
 """
@@ -23,12 +26,16 @@ import numpy as np
 # Slot header (src/slots.rs, repr(C), little-endian)
 # ---------------------------------------------------------------------------------------------
 
-HEADER_FMT = "<IHBBIIIIIHHhhHHIBB2x16hIIII"
+HEADER_FMT_V1 = "<IHBBIIIIIHHhhHHIBB2x16hIIII"
+HEADER_FMT = HEADER_FMT_V1 + "II"  # version 2: + edges_offset, edges_bytes
 HEADER_FIELDS = (
     "magic version kind flags capture index frame t_first_us t_last_us width height x_shift "
     "y_shift hts vts exposure_lines sensor_gain n_rects params raw_offset raw_bytes proc_offset "
-    "proc_bytes"
+    "proc_bytes edges_offset edges_bytes"
 ).split()
+# results::Edge (repr(C), 20 bytes)
+EDGE_FMT = "<6hH6B"
+EDGE_FIELDS = "x0 y0 x1 y1 nx ny edgels dark bright contrast rms rect flags".split()
 RECT_FMT = "<HHHHB1x"  # x, y, w, h, bin (+ padding): 10 bytes
 MAGIC = int.from_bytes(b"SLOT", "little")
 KIND_RAW, KIND_PROCESSED = 1, 2
@@ -36,11 +43,13 @@ FLAG_FOLLOWS = 1
 
 
 def parse_header(b):
-    n = struct.calcsize(HEADER_FMT)
-    v = struct.unpack_from(HEADER_FMT, b)
-    h = {}
+    version = struct.unpack_from("<H", b, 4)[0]
+    fmt = HEADER_FMT_V1 if version < 2 else HEADER_FMT
+    n = struct.calcsize(fmt)
+    v = struct.unpack_from(fmt, b)
+    h = {"edges_offset": 0, "edges_bytes": 0}
     i = 0
-    for name in HEADER_FIELDS:
+    for name in HEADER_FIELDS[:len(v) - 15]:
         if name == "params":
             h[name] = list(v[i:i + 16])
             i += 16
@@ -77,9 +86,10 @@ def extract(log_path, out_dir):
         try:
             if kind == "S":
                 slot, hl, rl, pl = map(int, rest[:4])
-                slots[slot] = {"len": {"h": hl, "r": rl, "p": pl},
-                               "data": {s: bytearray(n) for s, n in (("h", hl), ("r", rl), ("p", pl))},
-                               "got": {"h": 0, "r": 0, "p": 0}, "bad": 0}
+                gl = int(rest[4]) if len(rest) > 4 else 0  # version 2: edges
+                lens = {"h": hl, "r": rl, "p": pl, "g": gl}
+                slots[slot] = {"len": lens, "data": {s: bytearray(n) for s, n in lens.items()},
+                               "got": {s: 0 for s in lens}, "bad": 0}
             elif kind == "D":
                 slot, sec, off = int(rest[0]), rest[1], int(rest[2])
                 data = base64.b64decode(rest[3].translate(TO_STD), validate=True)
@@ -93,7 +103,7 @@ def extract(log_path, out_dir):
                 st = slots.pop(slot, None)
                 if st is None:
                     continue
-                whole = bytes(st["data"]["h"] + st["data"]["r"] + st["data"]["p"])
+                whole = bytes(st["data"]["h"] + st["data"]["r"] + st["data"]["p"] + st["data"]["g"])
                 if st["bad"] or st["got"] != st["len"] or zlib.crc32(whole) != crc:
                     incomplete += 1
                     print(f"slot {slot}: incomplete ({st['got']} of {st['len']}, {st['bad']} bad lines)")
@@ -106,7 +116,7 @@ def extract(log_path, out_dir):
                 hdr = {k: v for k, v in h.items() if k != "rects"}
                 np.savez(os.path.join(out_dir, f"c{h['capture']:03}_{h['index']:04}.npz"),
                          header=np.array([hdr], dtype=object), rects=np.array(h["rects"], np.int32).reshape(-1, 5),
-                         raw=raw, proc=proc)
+                         raw=raw, proc=proc, edges=np.frombuffer(bytes(st["data"]["g"]), np.uint8))
                 saved += 1
         except (ValueError, KeyError, IndexError, base64.binascii.Error):
             bad_lines += 1
@@ -117,12 +127,18 @@ def extract(log_path, out_dir):
     return saved, incomplete, bad_lines
 
 
+def parse_board_edges(b):
+    n = struct.calcsize(EDGE_FMT)
+    return [dict(zip(EDGE_FIELDS, struct.unpack_from(EDGE_FMT, b, k))) for k in range(0, len(b) - n + 1, n)]
+
+
 def load(out_dir):
     caps = {}
     for f in sorted(glob.glob(os.path.join(out_dir, "c*_*.npz"))):
         z = np.load(f, allow_pickle=True)
         h = z["header"][0]
         h["rects"] = [tuple(r) for r in z["rects"]]
+        h["board_edges"] = parse_board_edges(z["edges"].tobytes()) if "edges" in z else None
         caps.setdefault(h["capture"], []).append((h, z["raw"], z["proc"]))
     return caps
 
@@ -398,9 +414,118 @@ def analyze(out_dir):
     return total_mismatch
 
 
+# ---------------------------------------------------------------------------------------------
+# Edges (the board's src/edges.rs, built for the host by tools/edges-host)
+# ---------------------------------------------------------------------------------------------
+
+HOST_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "edges-host")
+
+
+def export(h, proc, path):
+    """The input of tools/edges-host: magic, window, kernel params, rects, processed pixels."""
+    b = bytearray(b"EDG1")
+    b += struct.pack("<HH", h["width"], h["height"])
+    b += struct.pack("<16h", *h["params"])
+    b += struct.pack("<H", len(h["rects"]))
+    for (x, y, w, hh, bn) in h["rects"]:
+        b += struct.pack("<5H", x, y, w, hh, bn)
+    b += np.asarray(proc, "<u2").tobytes()
+    open(path, "wb").write(b)
+
+
+def run_edges_host(paths, extra):
+    import subprocess
+    subprocess.run(["cargo", "build", "--release", "-q"], cwd=HOST_DIR, check=True)
+    exe = os.path.join(HOST_DIR, "target/x86_64-unknown-linux-gnu/release/edges-host")
+    r = subprocess.run([exe, *extra, *paths], check=True, capture_output=True, text=True)
+    sys.stderr.write(r.stderr)
+    return r.stdout
+
+
+def parse_edges(text):
+    """file -> {"rects": [...], "edges": [...]} from the host tool's output."""
+    res, cur = {}, None
+    for line in text.splitlines():
+        f = line.split()
+        if not f:
+            continue
+        if f[0] == "F":
+            cur = res.setdefault(f[1], {"rects": [], "edges": []})
+        elif f[0] == "R":
+            cur["rects"].append(dict(zip("i x y w h bin edgels chains dropped fitted kept found".split(), map(int, f[1:]))))
+        elif f[0] == "E":
+            v = list(map(int, f[1:]))
+            cur["edges"].append(dict(zip("rect x0 y0 x1 y1 nx ny edgels dark bright contrast rms flags".split(), v)))
+    return res
+
+
+FLAG_NAMES = [(1, "T"), (2, "B"), (4, "L"), (8, "R"), (16, "dark"), (32, "span")]
+
+
+def draw_edges(h, proc, edges, path, scale=2):
+    from PIL import Image, ImageDraw
+    img, inside = mosaic(h, proc, 2)
+    v = np.clip(img.astype(np.float32) * 255.0 / 15, 0, 255).astype(np.uint8)
+    rgb = np.stack([v, v, v], -1)
+    rgb[~inside] = (0, 0, 64)
+    im = Image.fromarray(rgb).resize((rgb.shape[1] * scale, rgb.shape[0] * scale), Image.NEAREST)
+    d = ImageDraw.Draw(im)
+    for e in edges:
+        p0 = ((e["x0"] / 16 + 0.5) * scale, (e["y0"] / 16 + 0.5) * scale)
+        p1 = ((e["x1"] / 16 + 0.5) * scale, (e["y1"] / 16 + 0.5) * scale)
+        col = (255, 60, 60) if e["flags"] & 16 else (60, 255, 60)
+        if e["flags"] & 32:
+            col = (255, 200, 0) if e["flags"] & 16 else (0, 200, 255)
+        d.line([p0, p1], fill=col, width=2)
+        mx, my = (p0[0] + p1[0]) / 2, (p0[1] + p1[1]) / 2
+        d.line([(mx, my), (mx + e["nx"] / 16384 * 4 * scale, my + e["ny"] / 16384 * 4 * scale)], fill=(255, 0, 255), width=1)
+    im.save(path)
+
+
+def edges_cmd(out_dir, extra):
+    caps = load(out_dir)
+    ed = os.path.join(out_dir, "edges")
+    os.makedirs(ed, exist_ok=True)
+    jobs = []
+    for cap, frames in sorted(caps.items()):
+        for h, raw, proc in sorted(frames, key=lambda t: t[0]["index"]):
+            if not h["proc_bytes"]:
+                continue
+            path = os.path.join(ed, f"c{cap:03}_{h['index']:04}.bin")
+            export(h, proc, path)
+            jobs.append((path, h, proc))
+    if not jobs:
+        print("no processed slots")
+        return
+    text = run_edges_host([j[0] for j in jobs], extra)
+    open(os.path.join(ed, "edges.txt"), "w").write(text)
+    res = parse_edges(text)
+    for path, h, proc in jobs:
+        r = res[path]
+        draw_edges(h, proc, r["edges"], path[:-4] + ".png")
+        n_e = sum(x["edgels"] for x in r["rects"])
+        print(f"{os.path.basename(path)[:-4]}: {len(r['rects'])} rects, {n_e} edgels "
+              f"({n_e / max(1, len(proc)) * 100:.1f}% of {len(proc)} px), "
+              f"{sum(x['chains'] for x in r['rects'])} chains, {sum(x['dropped'] for x in r['rects'])} dropped, "
+              f"{sum(x['fitted'] for x in r['rects'])} fitted, {sum(x['kept'] for x in r['rects'])} kept, "
+              f"{len(r['edges'])} reported")
+        be = h.get("board_edges")
+        if be is not None and h.get("edges_bytes"):
+            host = [{k: e[k] for k in EDGE_FIELDS} for e in r["edges"]]
+            same = sum(1 for a, b in zip(host, be) if a == b)
+            print(f"  board: {len(be)} segments, {same} identical to the host's ({len(host)})"
+                  + ("" if same == len(be) == len(host) else " MISMATCH"))
+            for a, b in zip(host, be):
+                if a != b:
+                    print(f"  first difference: host {a}\n                    board {b}")
+                    break
+
+
 if __name__ == "__main__":
     if len(sys.argv) == 4 and sys.argv[1] == "extract":
         extract(sys.argv[2], sys.argv[3])
+    elif len(sys.argv) >= 3 and sys.argv[1] == "edges":
+        edges_cmd(sys.argv[2], sys.argv[3:])
     elif len(sys.argv) == 3 and sys.argv[1] == "analyze":
         sys.exit(1 if analyze(sys.argv[2]) else 0)
     else:

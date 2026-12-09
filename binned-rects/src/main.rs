@@ -35,6 +35,7 @@ mod camera;
 mod console;
 mod fmath;
 mod dump;
+mod edges;
 mod rects;
 mod results;
 mod ring;
@@ -70,7 +71,7 @@ use static_cell::StaticCell;
 #[allow(unused_imports)]
 use fmath::F32Ext;
 use rects::{Rect, RectEncoder};
-use results::{FrameResult, RESULT_RECTS, RESULTS};
+use results::{FrameEdges, FrameResult};
 use ring::{Occluder, RingGeometry};
 use sensor::Sensor;
 use slots::{CaptureDone, Command, KIND_PROCESSED, KIND_RAW, SlotHeader};
@@ -235,8 +236,12 @@ const LF_BIN: usize = 2;
 /// Line follower test: core 0 moves the bands by 8 px after each result (`Command::MoveX`), back
 /// and forth across the window.
 const HEAD_SWEEP: bool = true;
-/// Edge placeholder: pixels with |dx| + |dy| >= this (companded units, 0..62) are edges.
-const EDGE_THRESHOLD: u8 = 8;
+/// Edge detection (`edges.rs`): thresholds etc. in `EdgeParams::default()`; at most this many
+/// edgels chained per frame (the chaining costs per edgel: a cluttered scene must not overrun the
+/// frame).
+const EDGE_BUDGET: u32 = 3000;
+/// Print the segments of one frame every this many reports (0: never).
+const EDGE_PRINT_EVERY_REPORTS: u32 = 10;
 
 /// Lens: equidistant fisheye, 4.28 px per degree at full resolution, 2.14 binned (90 degrees at
 /// r = 193), centred on the binned image.
@@ -735,9 +740,15 @@ struct FrameState {
     copy_us: u32,
     copier: Copier,
 
-    /// The result being built, and the time spent on it.
-    result: FrameResult,
+    /// The results (the one being built: `results.back()`), and the time spent on this one.
+    results: results::Publisher,
     edge_us: u32,
+    edges: FrameEdges,
+    /// Rectangles complete but without edge detection yet: done when the camera core is idle
+    /// (`edge_work`), the rest at the frame's end. Run as each rectangle completes, the
+    /// detection piled onto the heavy top slices and tore frames.
+    edge_queue: alloc::vec::Vec<u8>,
+    edge_next: usize,
 
     want_preview: bool,
     preview: Preview,
@@ -796,8 +807,10 @@ impl FrameState {
         }
         self.encode_us = 0;
         self.edge_us = 0;
-        self.result.n_rects = self.encoder.rects().len().min(RESULT_RECTS) as u8;
-        self.result.edges = 0;
+        self.results.back().clear(self.encoder.rects().len());
+        self.edge_queue.clear();
+        self.edge_next = 0;
+        self.edges.start(&self.encoder.params());
         self.consumed.fill(false);
         self.want_preview = PREVIEW_STATE.load(SeqCst) == PREVIEW_WANTED;
         if self.want_preview {
@@ -836,13 +849,7 @@ impl FrameState {
                 if !self.consumed[i] && self.encoder.is_done(i) {
                     self.consumed[i] = true;
                     self.encoder.sample(i, HISTOGRAM_STEP);
-                    let t = now_us();
-                    let stats = results::edge_stats_pie(&self.encoder.rects()[i], self.encoder.output(i), EDGE_THRESHOLD);
-                    self.result.edges += stats.edges as u32;
-                    if i < RESULT_RECTS {
-                        self.result.rects[i] = stats;
-                    }
-                    self.edge_us += now_us().wrapping_sub(t);
+                    self.edge_queue.push(i as u8);
                     if self.want_preview {
                         self.rect_preview(i);
                     }
@@ -873,6 +880,19 @@ impl FrameState {
         }
     }
 
+    /// Edge detection of the next queued rectangle, if any (false if none).
+    fn edge_work(&mut self) -> bool {
+        let Some(&i) = self.edge_queue.get(self.edge_next) else {
+            return false;
+        };
+        self.edge_next += 1;
+        let i = i as usize;
+        let t = now_us();
+        self.edges.rect(i, &self.encoder.rects()[i], self.encoder.output(i), self.results.back());
+        self.edge_us += now_us().wrapping_sub(t);
+        true
+    }
+
     /// Samples of rectangle `i` (just completed) at the preview points: gray level (0..15) and
     /// gradient magnitude (|dx| + |dy|, 0..62, companded).
     fn rect_preview(&mut self, i: usize) {
@@ -894,6 +914,9 @@ impl FrameState {
     fn finish(&mut self, ready_at: u32) {
         self.in_progress = false;
         if self.encode {
+            let t = now_us();
+            while self.edge_work() {}
+            BUSY_US.fetch_add(now_us().wrapping_sub(t), SeqCst);
             if !self.encoder.finish_frame() {
                 return; // cannot happen when all slices were processed
             }
@@ -903,17 +926,26 @@ impl FrameState {
             let s = &self.encoder.stretch;
             STRETCH.store(s.lo as u32 | (s.hi as u32) << 16, SeqCst);
             // Publish the result (latest wins).
-            let r = &mut self.result;
-            r.seq = r.seq.wrapping_add(1);
+            let r = self.results.back();
             (r.frame, r.t_last_slice_us) = (self.frame_no, ready_at);
             (r.encode_us, r.edge_us, r.copy_us) = (self.encode_us, self.edge_us, self.copy_us);
             (r.gray_lo, r.gray_hi) = (s.lo as u16, s.hi as u16);
             r.t_ready_us = now_us();
-            RESULTS.signal(*r);
+            self.results.publish();
         }
         if let Some(slot) = self.slot.take() {
             let t = now_us();
             self.header.t_last_us = ready_at;
+            if self.encode && self.header.kind & KIND_PROCESSED != 0 {
+                // The frame's segments, for the host to check (CPU copy: ~3 KB at most).
+                let edges = self.results.last().edges();
+                let bytes = core::mem::size_of_val(edges);
+                unsafe { ptr::copy_nonoverlapping(edges.as_ptr().cast::<u8>(), slots::ptr(slot).add(slots::edges_offset()), bytes) };
+                slots::write_back(slot, slots::edges_offset(), bytes);
+                self.header.edges_bytes = bytes as u32;
+            } else {
+                self.header.edges_bytes = 0;
+            }
             let follows = self.capture.last_frame == Some(self.frame_no.wrapping_sub(1));
             self.header.flags = if follows { slots::FLAG_FOLLOWS } else { 0 };
             slots::write_header(slot, &self.header);
@@ -987,35 +1019,6 @@ fn process_slice(n: u32, k: usize, ready_at: u32, frame: &mut FrameState) {
 /// soon as it is reported complete; then a second frame with moved rectangles, checking that the
 /// first frame's outputs stay intact meanwhile.
 #[inline(never)]
-/// The PIE edge placeholder against the scalar one: random outputs, several shapes and thresholds.
-fn check_edge_kernel() -> Result<(), String> {
-    #[repr(C, align(16))]
-    struct Buf([u16; 448 * 64]);
-    let mut buf = alloc::boxed::Box::new(Buf([0; 448 * 64]));
-    let mut seed = 0x1234_5678u32;
-    let mut cases = 0;
-    for (k, &(w, h, bin)) in [(8u16, 1u16, 1u8), (16, 16, 1), (64, 16, 2), (192, 40, 2), (448, 16, 1), (448, 64, 1), (56, 3, 1)].iter().enumerate() {
-        for v in buf.0[..w as usize * h as usize].iter_mut() {
-            seed ^= seed << 13;
-            seed ^= seed >> 17;
-            seed ^= seed << 5;
-            // Mostly small gradients, like real outputs; every 4th case fully random.
-            *v = if k % 4 == 3 { seed as u16 } else { (seed as u16) & 0xC7C7 ^ if seed & 0x1_0000 != 0 { 0xF8F8 } else { 0 } };
-        }
-        let r = Rect::new(16 * bin as u16, 4 * bin as u16, w, h, bin);
-        for t in [0u8, 1, 3, 8, 20, 40, 62, 63] {
-            let out = &buf.0[..w as usize * h as usize];
-            let (a, b) = (results::edge_stats(&r, out, t), results::edge_stats_pie(&r, out, t));
-            if (a.edges, a.cx, a.cy) != (b.edges, b.cx, b.cy) {
-                return Err(alloc::format!("edge kernel: {r:?} threshold {t}: scalar {a:?}, PIE {b:?}"));
-            }
-            cases += 1;
-        }
-    }
-    log::info!("edge placeholder: PIE kernel matches the scalar reference ({cases} cases)");
-    Ok(())
-}
-
 fn check_rect_encoder() -> bool {
     const W: usize = 192;
     const H: usize = 96;
@@ -1186,6 +1189,171 @@ fn benchmark_rect_encoder(encoder: &mut RectEncoder, label: &str) {
             );
         }
     }
+}
+
+/// Edge detector cost on the encoder's outputs (the benchmark's noise frame: a worst case, every
+/// pixel textured): the PIE masks alone, then the whole detector, cold and hot.
+fn benchmark_edges(encoder: &RectEncoder, fe: &mut FrameEdges) {
+    let mhz = esp_hal::clock::cpu_clock().as_mhz() as f32;
+    let n = encoder.rects().len();
+    let mut result = FrameResult::boxed();
+    let mut masks_us = [0u32; 2];
+    for u in &mut masks_us {
+        let t = now_us();
+        for i in 0..n {
+            let r = encoder.rects()[i];
+            let g = edges::RectGeom { x: r.x, y: r.y, w: r.w, h: r.h, bin: r.bin };
+            let t = fe.params.threshold[r.bin as usize - 1];
+            core::hint::black_box(fe.detector.masks(&g, encoder.output(i), t, true));
+        }
+        *u = now_us().wrapping_sub(t);
+    }
+    // Breakdown on one wide rectangle of zeros, cache hot, in cycles per pixel.
+    {
+        let cycles = || -> u32 {
+            let c: u32;
+            unsafe { core::arch::asm!("csrr {0}, mcycle", out(reg) c) };
+            c
+        };
+        let (w, h) = (448usize, 16usize);
+        let out = rects::InternalBuf::<u16>::zeroed(w * h).unwrap();
+        let g = edges::RectGeom { x: 64, y: 64, w: w as u16, h: h as u16, bin: 1 };
+        let layout = edges::MapLayout::new(w, h);
+        let mut det = edges::EdgeDetector::new(w, h);
+        let tables = edges::Tables::new(&encoder.params());
+        let mut found = [edges::Edge::default(); edges::MAX_PER_RECT];
+        let px = (w * h * 20) as f32;
+        let t0 = cycles();
+        for _ in 0..20 {
+            det.detect(&g, 0, &out, &tables, &fe.params, u32::MAX, &mut found);
+        }
+        let detect = cycles().wrapping_sub(t0) as f32 / px;
+        let t0 = cycles();
+        for _ in 0..20 {
+            core::hint::black_box(det.masks(&g, &out, 8, true));
+        }
+        let masks = cycles().wrapping_sub(t0) as f32 / px;
+        let (map, mask) = det.buffers();
+        let mut st = [0f32; 2];
+        for (k, s) in st.iter_mut().enumerate() {
+            let t0 = cycles();
+            for _ in 0..20 {
+                edges::pie_stage(k as u8 + 1, &out, &layout, 8, map, mask);
+            }
+            *s = cycles().wrapping_sub(t0) as f32 / px;
+        }
+        log::info!(
+            "edge detector, 448x16 zeros, cache hot, cycles/px: detect {detect:.2}, masks {masks:.2}, candidate kernel {:.2}, \
+             thinning kernel {:.2}",
+            st[0],
+            st[1]
+        );
+        // Arithmetic throughput on this core (1000 dependent steps each).
+        {
+            let n = core::hint::black_box(1000u32);
+            let mut f = core::hint::black_box(1.0001f32);
+            let t0 = cycles();
+            for _ in 0..n {
+                f = f * 1.0001 + 0.5;
+            }
+            let fc = cycles().wrapping_sub(t0);
+            let mut x = core::hint::black_box(3i32);
+            let t0 = cycles();
+            for _ in 0..n {
+                x = x.wrapping_mul(7).wrapping_add(1);
+            }
+            let ic = cycles().wrapping_sub(t0);
+            let mut y = core::hint::black_box(3i64);
+            let t0 = cycles();
+            for _ in 0..n {
+                y = y.wrapping_add((x as i64).wrapping_mul(x as i64));
+            }
+            let lc = cycles().wrapping_sub(t0);
+            let mstatus: u32;
+            unsafe { core::arch::asm!("csrr {0}, mstatus", out(reg) mstatus) };
+            log::info!(
+                "camera core: 1000 x (f32 mul+add) {fc} cycles, (i32 mul+add) {ic}, (i64 mul+add) {lc}; mstatus 0x{mstatus:08x} \
+                 (FS {}) [{} {} {}]",
+                (mstatus >> 13) & 3,
+                core::hint::black_box(f),
+                core::hint::black_box(x),
+                core::hint::black_box(y)
+            );
+        }
+        // Per edgel: stripes (long vertical chains), then scattered edgels (tiny chains).
+        let mut out = out;
+        let mut det = edges::EdgeDetector::new(w, h); // (`buffers` took the other one's mask)
+        for pattern in 0..2 {
+            let mut seed = 0x9876_5431u32;
+            for j in 0..h {
+                for i in 0..w {
+                    seed ^= seed << 13;
+                    seed ^= seed >> 17;
+                    seed ^= seed << 5;
+                    let hit = if pattern == 0 { i % 8 == 4 } else { seed % 23 == 0 };
+                    let q: u16 = if hit { 20 } else if pattern == 0 && i % 8 != 0 { 2 } else { 0 };
+                    out[j * w + i] = ((q * 4) & 0xFC) | (((seed >> 8) as u16 & 1) << 9);
+                }
+            }
+            let instret = || -> u32 {
+                let c: u32;
+                unsafe { core::arch::asm!("csrr {0}, minstret", out(reg) c) };
+                c
+            };
+            for c in &edges::PROFILE {
+                c.store(0, SeqCst);
+            }
+            let (t0, i0) = (cycles(), instret());
+            let mut st = edges::RectStats::default();
+            for _ in 0..20 {
+                st = det.detect(&g, 0, &out, &tables, &fe.params, u32::MAX, &mut found);
+            }
+            let c = cycles().wrapping_sub(t0) as f32 / 20.0;
+            let ins = instret().wrapping_sub(i0) as f32 / 20.0;
+            log::info!("  pattern {pattern}: {c:.0} cycles, {ins:.0} instructions per detect ({:.0} per edgel)", ins / st.edgels.max(1) as f32);
+            let pr: [u32; 6] = core::array::from_fn(|k| edges::PROFILE[k].load(SeqCst) / 20);
+            log::info!(
+                "  pattern {pattern}: cycles / instructions per detect: masks {} / {}, chains {} / {}, segments {} / {}",
+                pr[0], pr[3], pr[1], pr[4], pr[2], pr[5]
+            );
+
+            log::info!(
+                "edge detector, pattern {pattern}: {} edgels, {} chains, {} found: {:.0} cycles per edgel after the masks",
+                st.edgels,
+                st.chains,
+                st.found,
+                (c - masks * (w * h) as f32) / st.edgels.max(1) as f32
+            );
+        }
+    }
+    let budget = fe.budget;
+    for limit in [budget, u32::MAX] {
+        fe.budget = limit;
+        let mut us = [0u32; 2];
+        for u in &mut us {
+            result.clear(n);
+            fe.start(&encoder.params());
+            let t = now_us();
+            for i in 0..n {
+                fe.rect(i, &encoder.rects()[i], encoder.output(i), &mut result);
+            }
+            *u = now_us().wrapping_sub(t);
+        }
+        let px = encoder.pixels() as f32;
+        log::info!(
+            "edge detector on the benchmark frame (budget {limit}): masks {} / {} us ({:.2} cycles/px), whole {} / {} us \
+             (cold / hot), {} edgels ({:.0} cycles each after the masks), {} segments",
+            masks_us[0],
+            masks_us[1],
+            masks_us[1] as f32 * mhz / px,
+            us[0],
+            us[1],
+            result.edgels,
+            (us[1] as f32 - masks_us[1] as f32) * mhz / result.edgels.max(1) as f32,
+            result.n_edges
+        );
+    }
+    fe.budget = budget;
 }
 
 /// DMA (channel 1) and CPU copies of the slice ring (`SLOTS` slices, internal RAM) into PSRAM
@@ -1361,27 +1529,10 @@ async fn camera_main(hw: CameraHw, spawner: Spawner) -> Result<(), String> {
     let rect_list = rect_set(ROBOT, BIN2_BELOW_DEG, LF_BIN)?;
     let set_up_ms = t.elapsed().as_millis();
     let mut encoder = RectEncoder::new(WIDTH as usize, HEIGHT as usize, &rect_list)?;
-    check_edge_kernel()?;
-    {
-        // Edge placeholder cost over every rectangle's output (second pass cache-hot).
-        let mhz = esp_hal::clock::cpu_clock().as_mhz() as f32;
-        for (name, f) in [("scalar", results::edge_stats as fn(&Rect, &[u16], u8) -> results::RectResult), ("PIE", results::edge_stats_pie)] {
-            let mut us = [0u32; 2];
-            for u in &mut us {
-                let t = now_us();
-                for i in 0..encoder.rects().len() {
-                    core::hint::black_box(f(&encoder.rects()[i], encoder.output(i), EDGE_THRESHOLD));
-                }
-                *u = now_us().wrapping_sub(t);
-            }
-            log::info!(
-                "edge placeholder ({name}): {} / {} us per frame (cold / hot), {:.1} cycles/px",
-                us[0],
-                us[1],
-                us[1] as f32 * mhz / encoder.pixels() as f32
-            );
-        }
-    }
+    let cases = results::check_edges()?;
+    log::info!("edge detector: PIE kernels match the scalar reference ({cases} cases)");
+    let mut frame_edges = FrameEdges::new(&rect_list, edges::EdgeParams::default(), EDGE_BUDGET);
+    benchmark_edges(&encoder, &mut frame_edges);
     let bin2_px: usize = rect_list.iter().filter(|r| r.bin == 2).map(Rect::pixels).sum();
     log::info!(
         "{ROBOT:?}: {} rectangles ({} at bin 2), {} px ({bin2_px} at bin 2), set generated in {set_up_ms} ms; \
@@ -1450,6 +1601,7 @@ async fn camera_main(hw: CameraHw, spawner: Spawner) -> Result<(), String> {
     (header.width, header.height, header.x_shift, header.y_shift) = (WIDTH as u16, HEIGHT as u16, X_SHIFT, Y_SHIFT);
     (header.hts, header.vts, header.exposure_lines, header.sensor_gain) = (HTS, VTS, exposure, GAIN);
     (header.raw_offset, header.proc_offset) = (slots::raw_offset() as u32, slots::proc_offset() as u32);
+    header.edges_offset = slots::edges_offset() as u32;
     let mut rect_offsets = alloc::vec::Vec::new();
     let mut offset = 0;
     for r in encoder.rects() {
@@ -1473,8 +1625,11 @@ async fn camera_main(hw: CameraHw, spawner: Spawner) -> Result<(), String> {
         header,
         copy_us: 0,
         copier: Copier::new(),
-        result: FrameResult::new(),
+        results: results::Publisher::new(),
         edge_us: 0,
+        edges: frame_edges,
+        edge_queue: alloc::vec::Vec::with_capacity(rects::MAX_RECTS),
+        edge_next: 0,
         want_preview: false,
         preview: Preview::new(),
     });
@@ -1515,6 +1670,14 @@ async fn slice_loop(mut frame: alloc::boxed::Box<FrameState>, sensor: &mut Senso
             (last_ready, last_ready_at) = (ready, timer_now());
         }
         if ready == 0 || ahead <= 0 {
+            // Caught up: edge detection of the rectangles completed so far, one at a time.
+            if frame.in_progress && frame.encode {
+                let t = now_us();
+                if frame.edge_work() {
+                    BUSY_US.fetch_add(now_us().wrapping_sub(t), SeqCst);
+                    continue;
+                }
+            }
             let copying = !frame.copier.idle() || !frame.capture.unpublished.is_empty() || frame.capture.event.is_some();
             let left = (last_ready_at + STALL_US).saturating_sub(timer_now());
             if !wait_ready(ready, if copying { left.min(COPY_POLL_US) } else { left.max(1) }).await {
@@ -1762,9 +1925,13 @@ async fn report_loop() -> ! {
         let frame_us = 1e6 / fps.max(1.0);
         log::info!(
             "  results on core 0: {got} (missed {missed}), last slice -> core 0 avg {lat_avg} max {lat_max} us, \
-             hand-off max {handoff_max} us, edges {} | budget per frame {frame_us:.0} us: encode {encode_us}, \
-             edges {edge_us}, idle {:.0}%{}",
-            LAST_EDGES.load(SeqCst),
+             hand-off max {handoff_max} us | edgels {} segments {} (max {}, dropped {}) per frame, {} truncated \
+             | budget per frame {frame_us:.0} us: encode {encode_us}, edges {edge_us}, idle {:.0}%{}",
+            EDGELS_SUM.swap(0, SeqCst) / got.max(1),
+            SEGMENTS_SUM.swap(0, SeqCst) / got.max(1),
+            SEGMENTS_MAX.swap(0, SeqCst),
+            SEGMENTS_DROPPED.swap(0, SeqCst),
+            TRUNCATED.swap(0, SeqCst),
             100.0 - busy,
             if lag_min != u32::MAX { alloc::format!(" | moves applied after {lag_min}..{lag_max_moves} frames") } else { String::new() }
         );
@@ -1823,6 +1990,17 @@ async fn report_loop() -> ! {
         if reports % PREVIEW_EVERY_REPORTS == 0 {
             let _ = PREVIEW_STATE.compare_exchange(PREVIEW_IDLE, PREVIEW_WANTED, SeqCst, SeqCst);
         }
+        if EDGE_PRINT_EVERY_REPORTS > 0 && reports % EDGE_PRINT_EVERY_REPORTS == 5 {
+            if EDGE_SNAPSHOT.load(SeqCst).is_null() {
+                EDGE_SNAPSHOT.store(alloc::boxed::Box::into_raw(FrameResult::boxed()), SeqCst);
+            }
+            let _ = EDGE_PRINT.compare_exchange(PREVIEW_IDLE, PREVIEW_WANTED, SeqCst, SeqCst);
+        }
+        if EDGE_PRINT.load(SeqCst) == PREVIEW_READY {
+            // READY: this task owns the snapshot until it sets IDLE.
+            print_edges(unsafe { &*EDGE_SNAPSHOT.load(SeqCst) });
+            EDGE_PRINT.store(PREVIEW_IDLE, SeqCst);
+        }
         if PREVIEW_STATE.load(SeqCst) == PREVIEW_READY {
             // READY: this core owns PREVIEW until it sets IDLE.
             let p = unsafe { &*PREVIEW.0.get() };
@@ -1843,18 +2021,27 @@ static RESULTS_MISSED: AtomicU32 = AtomicU32::new(0);
 static RESULT_LAT_SUM: AtomicU32 = AtomicU32::new(0); // last slice in memory -> result on core 0, us
 static RESULT_LAT_MAX: AtomicU32 = AtomicU32::new(0);
 static HANDOFF_MAX: AtomicU32 = AtomicU32::new(0); // result published -> on core 0, us
-static LAST_EDGES: AtomicU32 = AtomicU32::new(0);
+static EDGELS_SUM: AtomicU32 = AtomicU32::new(0); // edgels / segments of the results received
+static SEGMENTS_SUM: AtomicU32 = AtomicU32::new(0);
+static SEGMENTS_MAX: AtomicU32 = AtomicU32::new(0);
+static SEGMENTS_DROPPED: AtomicU32 = AtomicU32::new(0);
+static TRUNCATED: AtomicU32 = AtomicU32::new(0); // results with rectangles cut by the edgel budget
+/// A copy of one result for the report to print (`EDGE_PRINT_*`): the report sets WANTED, the
+/// robot task fills `EDGE_SNAPSHOT` (allocated by the report) and sets READY.
+static EDGE_PRINT: AtomicU8 = AtomicU8::new(PREVIEW_IDLE);
+static EDGE_SNAPSHOT: core::sync::atomic::AtomicPtr<FrameResult> = core::sync::atomic::AtomicPtr::new(ptr::null_mut());
 static MOVE_LAG_MIN: AtomicU32 = AtomicU32::new(u32::MAX); // frames from the result that asked for a move to the first frame with it
 static MOVE_LAG_MAX: AtomicU32 = AtomicU32::new(0);
 
 #[embassy_executor::task]
 async fn robot_task() {
+    let mut rx = results::Receiver::new();
     let mut last_seq = 0u32;
     // Line follower head sweep: the position asked for, and the frame whose result asked.
     let mut pending: Option<(u16, u32)> = None;
     let mut sweep_k = 0u32;
     loop {
-        let r = RESULTS.wait().await;
+        let r = rx.next().await;
         let now = now_us();
         RESULTS_GOT.fetch_add(1, SeqCst);
         if last_seq != 0 {
@@ -1865,7 +2052,21 @@ async fn robot_task() {
         RESULT_LAT_SUM.fetch_add(latency, SeqCst);
         RESULT_LAT_MAX.fetch_max(latency, SeqCst);
         HANDOFF_MAX.fetch_max(now.wrapping_sub(r.t_ready_us), SeqCst);
-        LAST_EDGES.store(r.edges, SeqCst);
+        EDGELS_SUM.fetch_add(r.edgels, SeqCst);
+        SEGMENTS_SUM.fetch_add(r.n_edges as u32, SeqCst);
+        SEGMENTS_MAX.fetch_max(r.n_edges as u32, SeqCst);
+        SEGMENTS_DROPPED.fetch_add(r.edges_dropped as u32, SeqCst);
+        if r.rects().iter().any(|x| x.truncated) {
+            TRUNCATED.fetch_add(1, SeqCst);
+        }
+        if EDGE_PRINT.load(SeqCst) == PREVIEW_WANTED {
+            let p = EDGE_SNAPSHOT.load(SeqCst);
+            if !p.is_null() {
+                // WANTED: this task owns the snapshot until it publishes READY.
+                unsafe { *p = *r };
+                EDGE_PRINT.store(PREVIEW_READY, SeqCst);
+            }
+        }
 
         if ROBOT == Robot::LineFollower && HEAD_SWEEP && r.n_rects > 0 {
             let x_now = r.rects[0].x;
@@ -2233,6 +2434,39 @@ async fn stress_test() {
 
 /// Low-resolution ASCII rendering, for checking the image over a serial console: values 0..full
 /// on a ramp; `OUTSIDE` (not in the ring) blank.
+/// The segments of a result, one line each (window px, normal towards the bright side).
+fn print_edges(r: &FrameResult) {
+    log::info!(
+        "frame {}: {} edgels, {} segments ({} dropped), edges {} us:",
+        r.frame,
+        r.edgels,
+        r.n_edges,
+        r.edges_dropped,
+        r.edge_us
+    );
+    for e in r.edges() {
+        let ((x0, y0), (x1, y1), (nx, ny)) = (e.p0(), e.p1(), e.normal());
+        let flags = e.flags;
+        log::info!(
+            "  rect {:2} ({x0:5.1},{y0:5.1})-({x1:5.1},{y1:5.1}) len {:5.1} n ({nx:5.2},{ny:5.2}) dark {:3} bright {:3} \
+             step {:3} rms {:.2} edgels {:3}{}{}{}{}{}{}",
+            e.rect,
+            e.length(),
+            e.dark,
+            e.bright,
+            e.contrast,
+            e.rms as f32 / edges::SUBPX,
+            e.edgels,
+            if flags & edges::TOUCH_TOP != 0 { " T" } else { "" },
+            if flags & edges::TOUCH_BOTTOM != 0 { " B" } else { "" },
+            if flags & edges::TOUCH_LEFT != 0 { " L" } else { "" },
+            if flags & edges::TOUCH_RIGHT != 0 { " R" } else { "" },
+            if flags & edges::DARK != 0 { " dark" } else { "" },
+            if flags & edges::SPAN != 0 { " span" } else { "" },
+        );
+    }
+}
+
 fn print_preview(label: &str, samples: &PreviewSamples, full: usize) {
     const RAMP: &[u8] = b".,:;-=+*#%@";
     let mut out = String::with_capacity((PREVIEW_COLS + 1) * PREVIEW_ROWS + 1);

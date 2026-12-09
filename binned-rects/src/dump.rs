@@ -107,14 +107,15 @@ pub async fn dump_slot(slot: usize) {
     let header = unsafe {
         core::slice::from_raw_parts((&h as *const SlotHeader).cast::<u8>(), core::mem::size_of::<SlotHeader>())
     };
-    let (raw_len, proc_len) = (h.raw_bytes as usize, h.proc_bytes as usize);
-    crate::println!("#S {slot} {} {raw_len} {proc_len}", header.len());
+    let (raw_len, proc_len, edges_len) = (h.raw_bytes as usize, h.proc_bytes as usize, h.edges_bytes as usize);
+    crate::println!("#S {slot} {} {raw_len} {proc_len} {edges_len}", header.len());
     let base = slots::ptr(slot) as *const u8;
     // (section, in PSRAM or None for the header copy, length)
-    let sections: [(&str, Option<*const u8>, usize); 3] = [
+    let sections: [(&str, Option<*const u8>, usize); 4] = [
         ("h", None, header.len()),
         ("r", Some(unsafe { base.add(h.raw_offset as usize) }), raw_len),
         ("p", Some(unsafe { base.add(h.proc_offset as usize) }), proc_len),
+        ("g", Some(unsafe { base.add(h.edges_offset as usize) }), edges_len),
     ];
     let mut total = !0u32;
     let mut text = [0u8; CHUNK / 3 * 4 + 4];

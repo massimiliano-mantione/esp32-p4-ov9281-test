@@ -3,7 +3,8 @@
 //!
 //! Each slot is `SLOT_HEADER` bytes of `SlotHeader` followed by the raw frame (`width * height`
 //! bytes, at `raw_offset`) and the rectangles' outputs (each rectangle's `w * h` pixels in the
-//! order of the header's rectangle table, at `proc_offset`). All slots have the size of the
+//! order of the header's rectangle table, at `proc_offset`), then the frame's edge segments
+//! (`results::Edge`, as published, at `edges_offset`; version 2). All slots have the size of the
 //! largest content (raw + processed), so any slot can hold any kind.
 //!
 //! Ownership is handed over by the slot's state: FREE -> WRITING (the camera core allocates it)
@@ -25,7 +26,9 @@ pub const MAX_SLOTS: usize = 128;
 /// Bytes reserved for the header at the start of each slot.
 pub const SLOT_HEADER: usize = 4096;
 pub const MAGIC: u32 = u32::from_le_bytes(*b"SLOT");
-pub const VERSION: u16 = 1;
+pub const VERSION: u16 = 2;
+/// Bytes reserved for the edge segments (`results::MAX_FRAME_EDGES` of them).
+pub const EDGES_BYTES: usize = 4096;
 
 /// What a slot holds (bit set).
 pub const KIND_RAW: u8 = 1;
@@ -71,6 +74,9 @@ pub struct SlotHeader {
     pub raw_bytes: u32,
     pub proc_offset: u32,
     pub proc_bytes: u32,
+    /// Version 2: the frame's segments (`results::Edge`, 20 bytes each).
+    pub edges_offset: u32,
+    pub edges_bytes: u32,
     pub rects: [Rect; MAX_RECTS],
 }
 
@@ -103,6 +109,8 @@ impl SlotHeader {
             raw_bytes: 0,
             proc_offset: 0,
             proc_bytes: 0,
+            edges_offset: 0,
+            edges_bytes: 0,
             rects: [Rect::default(); MAX_RECTS],
         }
     }
@@ -118,16 +126,20 @@ static COUNT: AtomicUsize = AtomicUsize::new(0);
 static STATE: [AtomicU8; MAX_SLOTS] = [const { AtomicU8::new(FREE) }; MAX_SLOTS];
 /// Bytes of a slot's raw area (the processed area follows it).
 static RAW_BYTES: AtomicUsize = AtomicUsize::new(0);
+/// Bytes of a slot's processed area (the edges follow it).
+static PROC_BYTES: AtomicUsize = AtomicUsize::new(0);
+const _: () = assert!(crate::results::MAX_FRAME_EDGES * core::mem::size_of::<crate::results::Edge>() <= EDGES_BYTES);
 
 /// Lay the pool out over `size` bytes of PSRAM at `base`, for frames of `raw_bytes` and
 /// processed outputs of `proc_bytes`. Returns the number of slots.
 pub fn init(base: *mut u8, size: usize, raw_bytes: usize, proc_bytes: usize) -> usize {
-    let slot = (SLOT_HEADER + raw_bytes.next_multiple_of(64) + proc_bytes).next_multiple_of(4096);
+    let slot = (SLOT_HEADER + raw_bytes.next_multiple_of(64) + proc_bytes.next_multiple_of(64) + EDGES_BYTES).next_multiple_of(4096);
     let count = (size / slot).min(MAX_SLOTS);
     for s in &STATE {
         s.store(FREE, SeqCst);
     }
     RAW_BYTES.store(raw_bytes.next_multiple_of(64), SeqCst);
+    PROC_BYTES.store(proc_bytes.next_multiple_of(64), SeqCst);
     SLOT_BYTES.store(slot, SeqCst);
     BASE.store(base as usize, SeqCst);
     COUNT.store(count, SeqCst);
@@ -153,6 +165,10 @@ pub fn raw_offset() -> usize {
 
 pub fn proc_offset() -> usize {
     SLOT_HEADER + RAW_BYTES.load(SeqCst)
+}
+
+pub fn edges_offset() -> usize {
+    proc_offset() + PROC_BYTES.load(SeqCst)
 }
 
 pub fn state(i: usize) -> u8 {

@@ -35,7 +35,7 @@ fn assemble_pie(manifest: &Path, out: &Path) {
     let lib = out.join("libring_pie.a");
     let _ = std::fs::remove_file(&lib);
 
-    for name in ["ring_pie", "pie_spike"] {
+    for name in ["ring_pie", "pie_spike", "edges_pie"] {
         let src = manifest.join(format!("asm/{name}.S"));
         println!("cargo:rerun-if-changed={}", src.display());
         let obj = out.join(format!("{name}.o"));
