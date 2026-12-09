@@ -1,11 +1,11 @@
 # binned-rects: OV9281 binned, racing the beam, rectangle outputs, PSRAM slots, Embassy (P4 rev v1.3)
 
 Merge of `../plain-esp32-hal` (2x2 sensor binning) and `../no-hardware-binning` (DMA slice ring),
-being built step by step (plan and results in README.md: read it first). Steps 1-4 are done
-(spikes, binned slice pipeline in Embassy, rectangle encoder); next: step 5, PSRAM slot pool and
-capture modes.
+being built step by step (plan and results in README.md: read it first). Steps 1-5 are done
+(spikes, binned slice pipeline in Embassy, rectangle encoder, PSRAM slot pool and capture modes);
+next: step 6, results channel and edge-detection placeholder.
 
-## Program structure (step 4)
+## Program structure (steps 4-5)
 - Core 0 `#[esp_rtos::main]`: clocks (MPLL 400), heaps, `esp_rtos::start`, starts core 1
   (`start_second_core`: PIE on, Embassy executor, `camera_task`), waits for `STREAMING`, then
   `report_loop` (1 s Ticker, preview every 10 s via `PREVIEW_STATE`). No watchdog loop here.
@@ -20,6 +20,17 @@ capture modes.
   outputs, `is_done`, `last`, `set_position`), parameters (companding, stretch, flat gain folded
   into OFF/SC), scalar reference, set generators `band_cover` (minisumo) and `column_bands` (line
   follower), `kernel_cycles`. Kernels in `asm/ring_pie.S` (names kept from the ring encoder).
+- `slots.rs`: PSRAM slot pool (106 x 308 KB: header + raw + processed), states FREE/WRITING/FULL,
+  `SlotHeader` (incl. kernel params and rect table), `Command` (Process/Capture/Recorder/Freeze,
+  via `COMMANDS`) and `CaptureDone` (via `EVENTS`). PSRAM is set up on core 0 (`Psram::new`,
+  MHZ_200) and handed to core 1 in `CameraHw`.
+- Capture on the camera core: `Capture` (state machine, deferred publishing), `Copier` (DW-GDMA
+  channel 1 mem2mem chains, `camera::m2m_*`, polled each slice and every `COPY_POLL_US` while
+  pending; `COPY_DMA = false` = CPU copies). Commands are applied at frame starts after draining
+  the copier. Overload policy: skip a frame whose first slice lags >= `SKIP_LAG`, and the frame
+  after a torn one.
+- Core 0 `capture_test` task (`CAPTURE_TEST`): raw, processed, both (reference check of the saved
+  rects against the saved raw frame), recorder + freeze, pool limit; `STRESS_TEST`.
 - `ring.rs`: only the lens/robot model now (`RingGeometry`, `Occluder`, `scan_row`).
 - `sensor.rs`: `set_mode_binned(w, h, x_shift, y_shift)` on the 648x408 binned image (offsets in
   binned px); the vertical crop also shrinks the array window (needed to raise the frame rate).
@@ -39,6 +50,15 @@ capture modes.
 - `asm/pie_spike.S`: q-register load/store helpers; build.rs assembles every listed asm/*.S.
 
 ## New traps
+- Core 0 streaming PSRAM through the cache (~120 MB/s) stalls the camera core (frames torn);
+  throttle core-0 slot reads (64 KB bursts + 10 ms pause) or use DMA. Internal-RAM traffic and
+  cache invalidations are harmless.
+- Slot cache rules: data in slots is written by DMA, so readers invalidate L1+L2 (never write
+  back over it); the camera core writes headers by CPU and writes them back (L1+L2); rect outputs
+  are written back (L1) before the DMA reads them. `csi_init` resets the whole DW-GDMA (ch 1 too:
+  `Copier::reset` after a receiver restart).
+- Core 0 heap is the shared heap (~129 KB free with the minisumo encoder): don't collect
+  `SlotHeader`s (2.6 KB each) in Vecs.
 - esp-hal's `SoftwareInterrupt::raise` hung when raising the other core's interrupt (froze both
   cores on any cross-core Embassy wake): fixed in patches/esp-hal-1.2.3.patch. Re-run
   `./vendor.sh` only with that patch in place.

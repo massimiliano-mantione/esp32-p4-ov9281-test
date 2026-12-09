@@ -266,6 +266,7 @@ pub fn gray(p: u16) -> u8 {
 
 /// An output rectangle: window pixels x .. x + bin * w, y .. y + bin * h, encoded into w x h
 /// pixels (see the module documentation for the constraints).
+#[repr(C)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
 pub struct Rect {
     pub x: u16,
@@ -754,35 +755,16 @@ impl RectEncoder {
         true
     }
 
+    /// The kernel parameters of the frame being encoded (fixed from `start_frame` to
+    /// `finish_frame`), as `reference_pixel` takes them.
+    pub fn params(&self) -> [i16; 16] {
+        self.params.0
+    }
+
     /// The pixel the kernels must produce at output pixel (i, j) of rectangle `r` from the window
     /// frame `raw` (scalar reference), with the current parameters.
     pub fn reference_pixel(&self, raw: &[u8], r: &Rect, i: usize, j: usize) -> u16 {
-        let b = r.bin as usize;
-        let (xl, yl) = r.layer_xy();
-        let (u, v) = (xl + i, yl + j);
-        let g = |u: usize, v: usize| -> i32 {
-            let mut sum = 0;
-            for y in b * v..b * v + b {
-                for x in b * u..b * u + b {
-                    sum += raw[y * self.width + x] as i32;
-                }
-            }
-            if b == 2 { (sum * 2048) >> 12 } else { 2 * sum }
-        };
-        let h = |u: usize, v: usize| -> (i32, i32, i32) {
-            let n = |k: isize| g((u as isize + k) as usize, v);
-            let (m2, m1, c, p1, p2) = (n(-2), n(-1), n(0), n(1), n(2));
-            (-m2 - 2 * m1 + 2 * p1 + p2, m2 + 4 * m1 + 6 * c + 4 * p1 + p2, m1 + 2 * c + p1)
-        };
-        let hr: [_; 5] = core::array::from_fn(|k| h(u, v + k - 2));
-        let dx = hr[0].0 + 4 * hr[1].0 + 6 * hr[2].0 + 4 * hr[3].0 + hr[4].0;
-        let dy = -hr[0].1 - 2 * hr[1].1 + 2 * hr[3].1 + hr[4].1;
-        let s = hr[1].2 + 2 * hr[2].2 + hr[3].2;
-        let p = &self.params.0;
-        let level = (((s - p[6] as i32) * p[7] as i32) >> 12).clamp(0, 15);
-        let lo = 4 * self.companding.encode(dx) + (level >> 2);
-        let hi = 4 * self.companding.encode(dy) + (level & 3);
-        (lo as u8 as u16) | ((hi as u8 as u16) << 8)
+        reference_pixel(raw, self.width, r, i, j, &self.params.0)
     }
 
     /// Compare `out` (the output of rectangle `r`) with `reference_pixel` on `raw`. Returns the
@@ -802,6 +784,38 @@ impl RectEncoder {
         }
         mismatches
     }
+}
+
+/// The pixel the kernels produce at output pixel (i, j) of rectangle `r` from the window frame
+/// `raw` (`width` bytes per row), with kernel parameters `p` (`RectEncoder::params`, also in each
+/// slot header): the scalar reference.
+pub fn reference_pixel(raw: &[u8], width: usize, r: &Rect, i: usize, j: usize, p: &[i16; 16]) -> u16 {
+    let b = r.bin as usize;
+    let (xl, yl) = r.layer_xy();
+    let (u, v) = (xl + i, yl + j);
+    let g = |u: usize, v: usize| -> i32 {
+        let mut sum = 0;
+        for y in b * v..b * v + b {
+            for x in b * u..b * u + b {
+                sum += raw[y * width + x] as i32;
+            }
+        }
+        if b == 2 { (sum * 2048) >> 12 } else { 2 * sum }
+    };
+    let h = |u: usize, v: usize| -> (i32, i32, i32) {
+        let n = |k: isize| g((u as isize + k) as usize, v);
+        let (m2, m1, c, p1, p2) = (n(-2), n(-1), n(0), n(1), n(2));
+        (-m2 - 2 * m1 + 2 * p1 + p2, m2 + 4 * m1 + 6 * c + 4 * p1 + p2, m1 + 2 * c + p1)
+    };
+    let hr: [_; 5] = core::array::from_fn(|k| h(u, v + k - 2));
+    let dx = hr[0].0 + 4 * hr[1].0 + 6 * hr[2].0 + 4 * hr[3].0 + hr[4].0;
+    let dy = -hr[0].1 - 2 * hr[1].1 + 2 * hr[3].1 + hr[4].1;
+    let s = hr[1].2 + 2 * hr[2].2 + hr[3].2;
+    let companding = Companding { knee: p[0], fine: p[1], coarse: p[2] };
+    let level = (((s - p[6] as i32) * p[7] as i32) >> 12).clamp(0, 15);
+    let lo = 4 * companding.encode(dx) + (level >> 2);
+    let hi = 4 * companding.encode(dy) + (level & 3);
+    (lo as u8 as u16) | ((hi as u8 as u16) << 8)
 }
 
 // ---------------------------------------------------------------------------------------------

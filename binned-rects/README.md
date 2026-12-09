@@ -256,3 +256,93 @@ Streaming (core-1 load, including the histogram and the preview every 10 s):
 - **Preview:** sampling only the rows that fall in each rectangle and slice made the preview cheap.
   The step-3 weakness (an overloaded frame with extra preview work never completes) remains for
   overloaded settings only.
+
+## 5. Slot pool and capture modes (`src/slots.rs`)
+
+**The pool** holds 106 slots of 308 KB in the 32 MB of PSRAM. A slot holds a 4 KB header, then
+the raw frame (448 x 400 = 179,200 B), then the processed rectangles (129,408 B). Every slot has
+room for both, so any slot can hold any kind of capture.
+- **Header** (`SlotHeader`): magic and version, kind, capture number and index, frame number,
+  time stamps of the first and last slice, the sensor window and timing, exposure, gain, the
+  encoder's kernel parameters for that frame (enough to decode it or recompute it), the data
+  offsets and sizes, and the rectangle table.
+- **Slot states:** FREE → WRITING (the camera core allocates it) → FULL (published) → FREE
+  (core 0 is done with it).
+- **Commands** (`Command`): core 0 sends them through a channel, and the camera core applies them
+  at the next frame start.
+  - `Process` is normal processing.
+  - `Capture { kind, frames }` saves the next n frames. `kind` is raw, processed, or both;
+    raw-only skips the processing.
+  - `Recorder { kind, frames }` keeps the last n frames in a ring of slots, until `Freeze`
+    publishes them oldest first.
+  - The camera core sends `CaptureDone` back, with the frame count, gaps, drops, "out of slots"
+    and cancellation.
+
+**Copies go by DMA** (DW-GDMA channel 1, memory to memory, linked-list chains).
+- The camera core queues one copy per raw slice as the slice lands, and one per rectangle as it
+  completes. It polls the chain at every slice, and every 100 µs while copies are pending.
+- A slot is published only once its copies are done.
+- Rectangle outputs are written back from the L1 cache before the DMA reads them.
+- A raw slice copy that finishes after its ring slot has been reused is counted; the count was 0
+  throughout.
+
+| copy of 112 KB internal RAM → PSRAM | time | rate |
+|---|---|---|
+| DMA (channel 1), checked byte for byte: 0 differences | 311 µs | 368 MB/s |
+| CPU (`memcpy` + write-back) | 1,644 µs | 69 MB/s |
+
+Camera-core cost per saved frame, at 137 fps on the minisumo set:
+
+| mode | CPU copies (first version) | DMA |
+|---|---|---|
+| raw (no processing) | 2.5 ms | 0.12 ms |
+| processed | 1.7 ms: every other frame torn | 0.25 ms, 0 drops |
+| raw + processed | every frame torn | 0.30 ms, 0 drops |
+| recorder (processed) | — | 0.24 ms, 0 drops |
+
+**End-to-end test** (`CAPTURE_TEST`): core 0 runs it while streaming and the report continues.
+Result: PASSED.
+1. **Raw, 10 frames:** 10 consecutive frames (gapless), frame period 7,292–7,293 µs.
+2. **Processed, 10 frames:** 10 consecutive frames.
+3. **Raw + processed, 5 frames:** core 0 runs the scalar reference on each saved raw frame with the
+   saved kernel parameters. It reproduces all 64,704 saved rectangle pixels, in every frame.
+   This checks the whole chain: sensor, DMA ring, PIE encoder, DMA copies, headers and caches.
+4. **Recorder of 30 processed frames, frozen after 1 s:** the last 30 frames, consecutive, oldest
+   first.
+5. **More frames than slots:** 106 consecutive raw frames, then "out of slots".
+
+**First noise figures** come from the raw captures: the binned sensor at 8x analog gain and
+1.82 ms exposure, 10 frames, an indoor scene, 3 runs.
+- Temporal σ is 3.3–4.3 levels at a mean of 59–63 (centre 64x64 patch), and 3.5–4.9 over the
+  whole window (mean 77–81).
+- The "spatial" figure (28 in the centre, 57 over the window) is mostly the scene itself. Fixed
+  pattern noise needs a flat target; that's for step 7.
+
+**Policies:**
+- **Commands:** before a command is applied, the copy queue is drained, so a recorder's frames are
+  complete when it is published or freed.
+- **Freeze:** it patches only each slot's index and flags, in the first cache line of the header.
+  Re-reading and rewriting 30 headers cost a torn frame.
+- **Overload:**
+  - a frame whose first slice is already 8 slices behind is skipped whole;
+  - after a torn frame, the next frame is skipped whole too.
+  - An overload then costs a fraction of the frames instead of all of them. This replaces the
+    step-3 weakness, where a preview under overload stopped every frame from completing.
+
+**Core 0's memory traffic and the camera core** (`STRESS_TEST`, 3 s each, at 137 fps):
+
+| core 0 does | camera core |
+|---|---|
+| streaming reads of PSRAM through the cache (8 MB, ~120 MB/s) | collapses: 3 frames/s processed, all others torn or skipped |
+| cache invalidation of 8 MB, repeated (34 µs each) | unaffected |
+| streaming reads of internal RAM (256 KB, ~1 GB/s) | unaffected |
+| PSRAM reads throttled to 64 KB per 10 ms (5 MB/s) | unaffected |
+| computing in cache | unaffected |
+
+- The stall is specific to core 0's PSRAM cache misses, not to cache thrashing in general.
+- **Rule:** core 0 reads slots in bursts of at most 64 KB with a pause in between
+  (`PSRAM_BURST`, `PSRAM_PAUSE`), or by DMA. The test's own header scan and noise analysis do
+  this.
+- The one torn frame left in the test came from an unthrottled read: the sparse preview of a
+  saved slot.
+- A USB dump (step 7) needs far less than 5 MB/s.

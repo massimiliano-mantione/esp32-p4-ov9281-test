@@ -1,5 +1,6 @@
 //! OV9281 2x2 binned (by the sensor) on ESP32-P4 rev v1.3, esp-hal + Embassy on both cores,
-//! processed "racing the beam" into rectangles (step 4 of the plan in README.md).
+//! processed "racing the beam" into rectangles, with frames saved to PSRAM slots (step 5 of the
+//! plan in README.md).
 //!
 //! - The sensor outputs a `WIDTH` x `HEIGHT` window of its binned image (horizontal and vertical
 //!   crop, `Sensor::set_mode_binned`).
@@ -12,7 +13,12 @@
 //!   encoder, `rects.rs`: the output is a set of rectangles of 16-bit dx/dy/gray pixels, each one
 //!   complete as soon as its rows are in) and restarts the receive path when no slice arrives for
 //!   `STALL_US` (the stall watchdog).
-//! - Core 0 runs the report (once a second, previews every 10 s); later the robot logic.
+//! - Frames can be saved into a pool of PSRAM slots (`slots.rs`): raw, processed or both, a
+//!   number of consecutive frames or a recorder of the last frames until frozen. Core 0 sends the
+//!   commands (`COMMANDS`), the camera core applies them at frame starts and reports each capture's
+//!   end (`EVENTS`).
+//! - Core 0 runs the report (once a second, previews every 10 s), the capture test
+//!   (`CAPTURE_TEST`); later the robot logic.
 //!
 //! Slot reuse: once block n + SLOTS - 1 is complete, the DMA writes slice n + SLOTS into slice n's
 //! slot, so slice n must be processed within SLOTS - 1 slice periods. Skipped (overwritten before
@@ -31,6 +37,7 @@ mod fmath;
 mod rects;
 mod ring;
 mod sensor;
+mod slots;
 
 use alloc::string::String;
 use core::cell::UnsafeCell;
@@ -42,7 +49,7 @@ use core::task::Poll;
 
 use embassy_executor::Spawner;
 use embassy_futures::select::{Either, select};
-use embassy_sync::waitqueue::AtomicWaker;
+use embassy_sync::{blocking_mutex::raw::CriticalSectionRawMutex, channel::Channel, waitqueue::AtomicWaker};
 use embassy_time::{Duration as EDuration, Ticker, Timer};
 use esp_hal::{
     clock::{ClockConfig, ll::*},
@@ -50,6 +57,7 @@ use esp_hal::{
     i2c::master::{Config as I2cConfig, I2c},
     interrupt::{self, Priority},
     peripherals::{GPIO7, GPIO8, I2C0, Interrupt},
+    psram::{Psram, PsramConfig, PsramTimingParams},
     system::Stack,
     time::{Instant, Rate},
     timer::timg::TimerGroup,
@@ -62,6 +70,7 @@ use fmath::F32Ext;
 use rects::{Rect, RectEncoder};
 use ring::{Occluder, RingGeometry};
 use sensor::Sensor;
+use slots::{CaptureDone, Command, KIND_PROCESSED, KIND_RAW, SlotHeader};
 
 esp_bootloader_esp_idf::esp_app_desc!();
 
@@ -156,6 +165,24 @@ const RESTART_ALIGN: u32 = (SLICES / gcd(SLICES, SLOTS) * SLOTS) as u32;
 const STALL_US: u64 = 50_000;
 /// Ready-time slots, indexed by slice sequence number (a power of 2 so that it divides 2^32).
 const READY_SLOTS: usize = (2 * SLOTS).next_power_of_two();
+
+/// Overload policy: a frame whose first slice is already this many slices behind is skipped
+/// whole (instead of being torn half-way, and the next one too).
+const SKIP_LAG: usize = SLOTS / 2;
+/// Copy frames into the slots by DMA (DW-GDMA channel 1) instead of CPU copies.
+const COPY_DMA: bool = true;
+/// While copies are pending, the camera task polls them this often when no slice arrives.
+const COPY_POLL_US: u64 = 100;
+
+/// Run the capture test on core 0 (raw, processed, both with a reference check, recorder, pool
+/// limit), starting at this report.
+const CAPTURE_TEST: Option<u32> = Some(3);
+/// After the capture test: measure how core 0's memory traffic slows the camera core.
+const STRESS_TEST: bool = false;
+/// Core 0 reading PSRAM at full speed (~120 MB/s) stalls the camera core (frames torn): read
+/// slots in bursts of at most this many bytes, with `PSRAM_PAUSE` between them.
+const PSRAM_BURST: usize = 64 * 1024;
+const PSRAM_PAUSE: EDuration = EDuration::from_millis(10);
 
 /// Check every slice for torn reads (overwritten while processed) by its first cache line.
 const VERIFY: bool = true;
@@ -358,8 +385,19 @@ static BUSY_N: AtomicU32 = AtomicU32::new(0); // slices processed (BUSY_US is th
 static BUSY_MAX: AtomicU32 = AtomicU32::new(0); // longest slice, us
 static ENCODE_US: AtomicU32 = AtomicU32::new(0); // encoding time of the processed frames
 static START_MAX: AtomicU32 = AtomicU32::new(0); // longest frame start (position changes: re-planning), us
+static POLICY_SKIPS: AtomicU32 = AtomicU32::new(0); // frames skipped whole at their start (SKIP_LAG)
+static START_LAG_MAX: AtomicU32 = AtomicU32::new(0); // lag at the first slice of a frame
+static SAVED: AtomicU32 = AtomicU32::new(0); // frames saved into slots
+static COPY_US: AtomicU32 = AtomicU32::new(0); // time copying to the slots and writing them back
+static COPY_LATE: AtomicU32 = AtomicU32::new(0); // raw slice copies finished after their source was reused
+static MODE: AtomicU8 = AtomicU8::new(0); // 0 processing, else 1 + capture kind (| 0x10: recorder)
 static REPLANS: AtomicU32 = AtomicU32::new(0);
 static STRETCH: AtomicU32 = AtomicU32::new(0); // gray stretch range of the last frame: lo | hi << 16
+
+/// Core 0 -> camera core.
+static COMMANDS: Channel<CriticalSectionRawMutex, Command, 4> = Channel::new();
+/// Camera core -> core 0: a capture or recorder has ended.
+static EVENTS: Channel<CriticalSectionRawMutex, CaptureDone, 4> = Channel::new();
 
 /// Set by the camera core once the stream runs (the report starts then).
 static STREAMING: AtomicBool = AtomicBool::new(false);
@@ -415,23 +453,294 @@ fn preview_x(c: usize) -> usize {
     c * WIDTH as usize / PREVIEW_COLS + WIDTH as usize / (2 * PREVIEW_COLS)
 }
 
+/// Copies into the slots by DMA, queued in order and run as chains on DW-GDMA channel 1 (polled).
+struct Copier {
+    pending: alloc::collections::VecDeque<(camera::M2mCopy, Option<u32>)>,
+    /// Copies at the front of `pending` in the running chain.
+    running: usize,
+    submitted: u64,
+    completed: u64,
+}
+
+impl Copier {
+    fn new() -> Self {
+        Self { pending: alloc::collections::VecDeque::with_capacity(256), running: 0, submitted: 0, completed: 0 }
+    }
+
+    /// Queue a copy; `guard`: the slice number whose ring slot is the source (checked at the end).
+    fn submit(&mut self, src: *const u8, dst: *mut u8, len: usize, guard: Option<u32>) {
+        self.pending.push_back((camera::M2mCopy { src, dst, len }, guard));
+        self.submitted += 1;
+    }
+
+    fn poll(&mut self) {
+        if self.running > 0 {
+            if camera::m2m_busy() {
+                return;
+            }
+            let errors = camera::m2m_take_status() & 0x003f_7fe0;
+            if errors != 0 {
+                DMA_ERRORS.fetch_add(1, SeqCst);
+                DMA_ERROR_FLAGS.fetch_or(errors << 8, SeqCst);
+            }
+            let ready = READY.load(SeqCst);
+            for _ in 0..self.running {
+                if let Some((_, Some(n))) = self.pending.pop_front() {
+                    if ready.wrapping_sub(n) as usize >= SLOTS {
+                        COPY_LATE.fetch_add(1, SeqCst);
+                    }
+                }
+            }
+            self.completed += self.running as u64;
+            self.running = 0;
+        }
+        if !self.pending.is_empty() {
+            self.running = camera::m2m_start(self.pending.iter().map(|(c, _)| *c));
+        }
+    }
+
+    fn idle(&self) -> bool {
+        self.pending.is_empty()
+    }
+
+    fn drain(&mut self) {
+        while !self.idle() {
+            self.poll();
+        }
+    }
+
+    /// The controller was reset (receiver restart): run the lost chain again.
+    fn reset(&mut self) {
+        self.running = 0;
+        self.poll();
+    }
+}
+
+/// A capture or recorder in progress (camera core).
+enum CaptureMode {
+    Off,
+    /// `remaining` frames still to save.
+    Capture { remaining: u32 },
+    /// Ring of slots, the next one to write, how many hold a frame, and their frame numbers.
+    Recorder { ring: alloc::vec::Vec<usize>, frames: alloc::vec::Vec<u32>, next: usize, filled: usize },
+}
+
+struct Capture {
+    mode: CaptureMode,
+    kind: u8,
+    id: u32,
+    saved: u32,
+    gaps: u32,
+    dropped: u32,
+    last_frame: Option<u32>,
+    /// Slot of the frame in progress.
+    slot: Option<usize>,
+    /// Saved slots waiting for their copies (copy sequence number) before being published, and the
+    /// end-of-capture event waiting for them.
+    unpublished: alloc::collections::VecDeque<(usize, u64)>,
+    event: Option<CaptureDone>,
+}
+
+impl Capture {
+    fn new() -> Self {
+        Self {
+            mode: CaptureMode::Off,
+            kind: 0,
+            id: 0,
+            saved: 0,
+            gaps: 0,
+            dropped: 0,
+            last_frame: None,
+            slot: None,
+            unpublished: alloc::collections::VecDeque::new(),
+            event: None,
+        }
+    }
+
+    fn active(&self) -> bool {
+        !matches!(self.mode, CaptureMode::Off)
+    }
+
+    fn command(&mut self, cmd: Command) {
+        match cmd {
+            Command::Process => self.end(true, false),
+            Command::Freeze => self.end(false, false),
+            Command::Capture { kind, frames } | Command::Recorder { kind, frames } => {
+                self.end(true, false);
+                self.id += 1;
+                (self.kind, self.saved, self.gaps, self.dropped, self.last_frame) = (kind, 0, 0, 0, None);
+                self.mode = if let Command::Capture { .. } = cmd {
+                    CaptureMode::Capture { remaining: frames }
+                } else {
+                    let ring: alloc::vec::Vec<usize> = (0..frames).map_while(|_| slots::alloc()).collect();
+                    if ring.is_empty() {
+                        self.finish(true, false);
+                        return;
+                    }
+                    CaptureMode::Recorder { frames: alloc::vec![0; ring.len()], ring, next: 0, filled: 0 }
+                };
+                MODE.store(1 + kind | if let Command::Recorder { .. } = cmd { 0x10 } else { 0 }, SeqCst);
+            }
+        }
+    }
+
+    /// The slot for a frame starting now (None: not saving).
+    fn begin_frame(&mut self) -> Option<usize> {
+        match &self.mode {
+            CaptureMode::Off => None,
+            CaptureMode::Capture { .. } => {
+                if self.slot.is_none() {
+                    self.slot = slots::alloc();
+                    if self.slot.is_none() {
+                        self.finish(true, false);
+                    }
+                }
+                self.slot
+            }
+            CaptureMode::Recorder { ring, next, .. } => {
+                self.slot = Some(ring[*next]);
+                self.slot
+            }
+        }
+    }
+
+    /// Publish the saved slots whose copies are done (`completed` copies), then the event.
+    fn poll(&mut self, completed: u64) {
+        while self.unpublished.front().is_some_and(|&(_, seq)| seq <= completed) {
+            slots::publish(self.unpublished.pop_front().unwrap().0);
+        }
+        if self.unpublished.is_empty() {
+            if let Some(done) = self.event.take() {
+                if EVENTS.try_send(done).is_err() {
+                    log::warn!("capture event lost: {done:?}");
+                }
+            }
+        }
+    }
+
+    /// The frame in `slot` is complete (its copies up to number `seq` queued): published once
+    /// they are done.
+    fn frame_saved(&mut self, frame_no: u32, seq: u64) {
+        let follows = self.last_frame == Some(frame_no.wrapping_sub(1));
+        if self.last_frame.is_some() && !follows {
+            self.gaps += 1;
+        }
+        self.last_frame = Some(frame_no);
+        self.saved += 1;
+        SAVED.fetch_add(1, SeqCst);
+        match &mut self.mode {
+            CaptureMode::Off => {}
+            CaptureMode::Capture { remaining } => {
+                self.unpublished.push_back((self.slot.take().unwrap(), seq));
+                *remaining -= 1;
+                if *remaining == 0 {
+                    self.finish(false, false);
+                }
+            }
+            CaptureMode::Recorder { ring, frames, next, filled } => {
+                frames[*next] = frame_no;
+                *next = (*next + 1) % ring.len();
+                *filled = (*filled + 1).min(ring.len());
+                self.slot = None;
+            }
+        }
+    }
+
+    /// End the capture: `cancel` frees a recorder's slots, otherwise they are published oldest
+    /// first (renumbered, with their FOLLOWS flags).
+    fn end(&mut self, cancel: bool, out_of_slots: bool) {
+        if let CaptureMode::Recorder { ring, frames, next, filled } = &self.mode {
+            let n = ring.len();
+            let start = if *filled == n { *next } else { 0 };
+            let mut gaps = 0;
+            for k in 0..n {
+                let slot = ring[(start + k) % n];
+                if cancel || k >= *filled {
+                    slots::release(slot);
+                    continue;
+                }
+                let follows = k > 0 && frames[(start + k) % n] == frames[(start + k - 1) % n].wrapping_add(1);
+                gaps += (k > 0 && !follows) as u32;
+                slots::patch_header(slot, if follows { slots::FLAG_FOLLOWS } else { 0 }, k as u32);
+                slots::publish(slot);
+            }
+            self.saved = if cancel { 0 } else { *filled as u32 };
+            self.gaps = gaps;
+        }
+        if self.active() {
+            self.finish(out_of_slots, cancel);
+        }
+    }
+
+    fn finish(&mut self, out_of_slots: bool, cancelled: bool) {
+        if let (CaptureMode::Capture { .. }, Some(slot)) = (&self.mode, self.slot.take()) {
+            slots::release(slot); // the frame in progress
+        }
+        let done = CaptureDone {
+            capture: self.id,
+            kind: self.kind,
+            frames: self.saved,
+            gaps: self.gaps,
+            dropped: self.dropped,
+            out_of_slots,
+            cancelled,
+        };
+        self.event = Some(done); // sent by `poll` once the slots are published
+        self.mode = CaptureMode::Off;
+        self.slot = None;
+        MODE.store(0, SeqCst);
+    }
+}
+
 /// Results accumulated over the slices of one frame.
 struct FrameState {
     complete: bool,
+    /// The frame started and has not finished (still true at the next start: it was dropped).
+    in_progress: bool,
     frames: u32,
+    /// This frame's number (slice number / SLICES).
+    frame_no: u32,
+    /// This frame is encoded (not when only saving raw frames).
+    encode: bool,
 
     encoder: RectEncoder,
     encode_us: u32,
-    /// Rectangles of this frame already consumed (histogram, preview).
+    /// Rectangles of this frame already consumed (histogram, preview, slot).
     consumed: alloc::vec::Vec<bool>,
+    /// Offset of each rectangle's output in a slot's processed area (pixels).
+    rect_offsets: alloc::vec::Vec<usize>,
+
+    capture: Capture,
+    /// Slot of this frame, if saved.
+    slot: Option<usize>,
+    header: alloc::boxed::Box<SlotHeader>,
+    copy_us: u32,
+    copier: Copier,
 
     want_preview: bool,
     preview: Preview,
 }
 
 impl FrameState {
-    fn start(&mut self) {
+    fn start(&mut self, frame_no: u32, ready_at: u32) {
+        if self.in_progress && self.slot.is_some() {
+            self.capture.dropped += 1; // the previous frame was dropped: its slot is reused
+        }
+        self.in_progress = true;
         self.complete = true;
+        self.frame_no = frame_no;
+        while let Ok(cmd) = COMMANDS.try_receive() {
+            // Recorder slots are published (or freed) at once: their copies must be done.
+            self.copier.drain();
+            self.poll();
+            self.capture.command(cmd);
+        }
+        self.poll();
+        self.slot = self.capture.begin_frame();
+        let kind = if self.slot.is_some() { self.capture.kind } else { 0 };
+        self.encode = kind != KIND_RAW;
+        self.copy_us = 0;
+
         if ROBOT == Robot::LineFollower && HEAD_SWEEP {
             // Back and forth over the whole window, 8 px (one block at bin 1) per frame.
             let r = self.encoder.rects()[0];
@@ -446,11 +755,27 @@ impl FrameState {
             }
         }
         self.frames = self.frames.wrapping_add(1);
-        let t = now_us();
-        if self.encoder.start_frame() {
-            REPLANS.fetch_add(1, SeqCst);
+        if self.encode {
+            let t = now_us();
+            if self.encoder.start_frame() {
+                REPLANS.fetch_add(1, SeqCst);
+            }
+            START_MAX.fetch_max(now_us().wrapping_sub(t), SeqCst);
         }
-        START_MAX.fetch_max(now_us().wrapping_sub(t), SeqCst);
+        if self.slot.is_some() {
+            let h = &mut self.header;
+            h.kind = kind;
+            h.capture = self.capture.id;
+            h.index = self.capture.saved;
+            h.frame = frame_no;
+            h.t_first_us = ready_at;
+            h.params = self.encoder.params();
+            let rects = self.encoder.rects();
+            h.n_rects = rects.len() as u8;
+            h.rects[..rects.len()].copy_from_slice(rects);
+            h.raw_bytes = if kind & KIND_RAW != 0 { WIDTH * HEIGHT } else { 0 };
+            h.proc_bytes = if kind & KIND_PROCESSED != 0 { 2 * self.encoder.pixels() as u32 } else { 0 };
+        }
         self.encode_us = 0;
         self.consumed.fill(false);
         self.want_preview = PREVIEW_STATE.load(SeqCst) == PREVIEW_WANTED;
@@ -460,19 +785,51 @@ impl FrameState {
         }
     }
 
-    /// The per-slice work: encoding, then whatever consumes the completed rectangles (here: the
-    /// gray-stretch histogram and the preview), and preview sampling.
-    fn process(&mut self, k: usize, pixels: &[u8]) {
-        let t = now_us();
-        self.encoder.push_rows(k * SLICE_ROWS, pixels);
-        self.encode_us += now_us().wrapping_sub(t);
+    /// Copies and publishing.
+    fn poll(&mut self) {
+        self.copier.poll();
+        self.capture.poll(self.copier.completed);
+    }
 
-        for i in 0..self.consumed.len() {
-            if !self.consumed[i] && self.encoder.is_done(i) {
-                self.consumed[i] = true;
-                self.encoder.sample(i, HISTOGRAM_STEP);
-                if self.want_preview {
-                    self.rect_preview(i);
+    /// The per-slice work: saving the raw slice, encoding, then whatever consumes the completed
+    /// rectangles (the gray-stretch histogram, the preview, the slot), and preview sampling.
+    fn process(&mut self, n: u32, k: usize, pixels: &[u8]) {
+        if let Some(slot) = self.slot.filter(|_| self.header.kind & KIND_RAW != 0) {
+            let t = now_us();
+            let dst = unsafe { slots::ptr(slot).add(slots::raw_offset() + k * SLICE_BYTES) };
+            if COPY_DMA {
+                self.copier.submit(pixels.as_ptr(), dst, SLICE_BYTES, Some(n));
+                self.copier.poll();
+            } else {
+                unsafe { ptr::copy_nonoverlapping(pixels.as_ptr(), dst, SLICE_BYTES) };
+            }
+            self.copy_us += now_us().wrapping_sub(t);
+        }
+        if self.encode {
+            let t = now_us();
+            self.encoder.push_rows(k * SLICE_ROWS, pixels);
+            self.encode_us += now_us().wrapping_sub(t);
+
+            let save = self.slot.filter(|_| self.header.kind & KIND_PROCESSED != 0);
+            for i in 0..self.consumed.len() {
+                if !self.consumed[i] && self.encoder.is_done(i) {
+                    self.consumed[i] = true;
+                    self.encoder.sample(i, HISTOGRAM_STEP);
+                    if self.want_preview {
+                        self.rect_preview(i);
+                    }
+                    if let Some(slot) = save {
+                        let t = now_us();
+                        let out = self.encoder.output(i);
+                        let dst = unsafe { slots::ptr(slot).add(slots::proc_offset()).cast::<u16>().add(self.rect_offsets[i]) };
+                        if COPY_DMA {
+                            camera::cache_writeback(out.as_ptr().cast(), 2 * out.len());
+                            self.copier.submit(out.as_ptr().cast(), dst.cast(), 2 * out.len(), None);
+                        } else {
+                            unsafe { ptr::copy_nonoverlapping(out.as_ptr(), dst, out.len()) };
+                        }
+                        self.copy_us += now_us().wrapping_sub(t);
+                    }
                 }
             }
         }
@@ -505,14 +862,38 @@ impl FrameState {
         }
     }
 
-    fn finish(&mut self) {
-        if !self.encoder.finish_frame() {
-            return; // cannot happen when all slices were processed
+    /// The last slice is in (at `ready_at`).
+    fn finish(&mut self, ready_at: u32) {
+        self.in_progress = false;
+        if self.encode {
+            if !self.encoder.finish_frame() {
+                return; // cannot happen when all slices were processed
+            }
+            PROCESSED.fetch_add(1, SeqCst);
+            ENCODE_US.fetch_add(self.encode_us, SeqCst);
+            let s = &self.encoder.stretch;
+            STRETCH.store(s.lo as u32 | (s.hi as u32) << 16, SeqCst);
         }
-        PROCESSED.fetch_add(1, SeqCst);
-        ENCODE_US.fetch_add(self.encode_us, SeqCst);
-        let s = &self.encoder.stretch;
-        STRETCH.store(s.lo as u32 | (s.hi as u32) << 16, SeqCst);
+        if let Some(slot) = self.slot.take() {
+            let t = now_us();
+            self.header.t_last_us = ready_at;
+            let follows = self.capture.last_frame == Some(self.frame_no.wrapping_sub(1));
+            self.header.flags = if follows { slots::FLAG_FOLLOWS } else { 0 };
+            slots::write_header(slot, &self.header);
+            let end = if COPY_DMA {
+                slots::SLOT_HEADER
+            } else if self.header.proc_bytes > 0 {
+                slots::proc_offset() + self.header.proc_bytes as usize
+            } else {
+                slots::raw_offset() + self.header.raw_bytes as usize
+            };
+            slots::write_back(slot, 0, end);
+            self.copier.poll();
+            self.copy_us += now_us().wrapping_sub(t);
+            COPY_US.fetch_add(self.copy_us, SeqCst);
+            self.capture.frame_saved(self.frame_no, self.copier.submitted);
+            self.capture.poll(self.copier.completed);
+        }
         if self.want_preview && PREVIEW_STATE.load(SeqCst) == PREVIEW_WANTED {
             // WANTED: this core owns PREVIEW until it publishes READY.
             let p = unsafe { &mut *PREVIEW.0.get() };
@@ -534,7 +915,8 @@ fn process_slice(n: u32, k: usize, ready_at: u32, frame: &mut FrameState) {
     camera::cache_invalidate(slice, SLICE_BYTES);
     let first_line = if VERIFY { read_line(slice) } else { [0; CACHE_LINE] };
 
-    frame.process(k, unsafe { core::slice::from_raw_parts(slice, SLICE_BYTES) });
+    frame.process(n, k, unsafe { core::slice::from_raw_parts(slice, SLICE_BYTES) });
+    frame.poll();
 
     // Torn: the DMA has (or may have) started writing slice n + SLOTS into this slot.
     let mut torn = READY.load(SeqCst).wrapping_sub(n) as usize >= SLOTS;
@@ -740,6 +1122,50 @@ fn benchmark_rect_encoder(encoder: &mut RectEncoder, label: &str) {
     }
 }
 
+/// DMA (channel 1) and CPU copies of the slice ring (`SLOTS` slices, internal RAM) into PSRAM
+/// slot 0, timed; the DMA copy checked byte for byte. Needs the controller set up (`csi_init`).
+fn benchmark_m2m() -> bool {
+    let bytes = SLOTS * SLICE_BYTES;
+    let dst = unsafe { slots::ptr(0).add(slots::raw_offset()) };
+    let src = slot_buf(0);
+    // Fresh data in the ring, in memory; no stale lines of the destination.
+    let mut seed = 0x9e37_79b9u32;
+    for i in 0..bytes {
+        seed ^= seed << 13;
+        seed ^= seed >> 17;
+        seed ^= seed << 5;
+        unsafe { *src.add(i) = (seed >> 24) as u8 };
+    }
+    camera::cache_writeback_invalidate(src, bytes);
+    unsafe { ptr::write_bytes(dst, 0, bytes) };
+    camera::cache_writeback_l1_l2(dst, bytes);
+    camera::cache_invalidate_l1_l2(dst, bytes);
+
+    let mut copier = Copier::new();
+    let t = now_us();
+    for k in 0..SLOTS {
+        copier.submit(slot_buf(k), unsafe { dst.add(k * SLICE_BYTES) }, SLICE_BYTES, None);
+    }
+    copier.drain();
+    let dma_us = now_us().wrapping_sub(t).max(1);
+    camera::cache_invalidate_l1_l2(dst, bytes);
+    let mismatches = (0..bytes).filter(|&i| unsafe { *dst.add(i) != *src.add(i) }).count();
+    let status = camera::m2m_take_status();
+
+    camera::cache_invalidate_l1_l2(dst, bytes);
+    let t = now_us();
+    unsafe { ptr::copy_nonoverlapping(src, dst, bytes) };
+    camera::cache_writeback_l1_l2(dst, bytes);
+    let cpu_us = now_us().wrapping_sub(t).max(1);
+    log::info!(
+        "copy of {bytes} B internal -> PSRAM: DMA {dma_us} us ({} MB/s), {mismatches} bytes differ, status 0x{status:x}; \
+         CPU {cpu_us} us ({} MB/s)",
+        bytes as u32 / dma_us,
+        bytes as u32 / cpu_us
+    );
+    mismatches == 0
+}
+
 /// A 64 x 24 map of a rectangle set: the bin of the rectangle covering each preview point ('+'
 /// where two overlap), blank outside.
 fn print_rect_map(rects: &[Rect]) {
@@ -801,14 +1227,14 @@ fn configure_sensor(sensor: &mut Sensor, width: u16, height: u16, y_shift: i16, 
     Ok(exposure)
 }
 
-/// Wait until `READY` differs from `seen`, for at most `STALL_US`: false on timeout.
-async fn wait_ready(seen: u32) -> bool {
+/// Wait until `READY` differs from `seen`, for at most `us`: false on timeout.
+async fn wait_ready(seen: u32, us: u64) -> bool {
     let changed = poll_fn(|cx| {
         SLICE_WAKER.register(cx.waker());
         if READY.load(SeqCst) != seen { Poll::Ready(()) } else { Poll::Pending }
     });
     WAKES.fetch_add(1, SeqCst);
-    matches!(select(changed, Timer::after(EDuration::from_micros(STALL_US))).await, Either::First(()))
+    matches!(select(changed, Timer::after(EDuration::from_micros(us))).await, Either::First(()))
 }
 
 /// Stall watchdog: restart the receive path (sensor stopped meanwhile) and renumber the slices
@@ -835,7 +1261,11 @@ struct CameraHw {
     i2c: I2C0<'static>,
     sda: GPIO7<'static>,
     scl: GPIO8<'static>,
+    psram_base: *mut u8,
+    psram_size: usize,
 }
+
+unsafe impl Send for CameraHw {}
 
 /// The camera core: set-up, self-test and benchmark, then the slice loop (never returns unless
 /// the set-up fails or `SWEEP` is on).
@@ -918,21 +1348,58 @@ async fn camera_main(hw: CameraHw) -> Result<(), String> {
 
     // ---- Stream -------------------------------------------------------------------------------
     start_receiver(WIDTH, HEIGHT)?;
-    camera::csi_start();
-    sensor.stream(true)?;
-    STREAMING.store(true, SeqCst);
+
+    // ---- Slot pool ----------------------------------------------------------------------------
+    let proc_bytes = 2 * encoder.pixels();
+    let n_slots = slots::init(hw.psram_base, hw.psram_size, (WIDTH * HEIGHT) as usize, proc_bytes);
+    log::info!(
+        "slot pool: {n_slots} slots of {} KB (header {} B, raw {} B, processed {proc_bytes} B) in {} MB of PSRAM",
+        slots::slot_bytes() / 1024,
+        core::mem::size_of::<SlotHeader>(),
+        WIDTH * HEIGHT,
+        hw.psram_size >> 20
+    );
+    let mut header = alloc::boxed::Box::new(SlotHeader::empty());
+    (header.width, header.height, header.x_shift, header.y_shift) = (WIDTH as u16, HEIGHT as u16, X_SHIFT, Y_SHIFT);
+    (header.hts, header.vts, header.exposure_lines, header.sensor_gain) = (HTS, VTS, exposure, GAIN);
+    (header.raw_offset, header.proc_offset) = (slots::raw_offset() as u32, slots::proc_offset() as u32);
+    let mut rect_offsets = alloc::vec::Vec::new();
+    let mut offset = 0;
+    for r in encoder.rects() {
+        rect_offsets.push(offset);
+        offset += r.pixels();
+    }
 
     let mut frame = FrameState {
         complete: false,
+        in_progress: false,
         frames: 0,
+        frame_no: 0,
+        encode: true,
         consumed: alloc::vec![false; encoder.rects().len()],
+        rect_offsets,
         encoder,
         encode_us: 0,
+        capture: Capture::new(),
+        slot: None,
+        header,
+        copy_us: 0,
+        copier: Copier::new(),
         want_preview: false,
         preview: Preview::new(),
     };
+    if !benchmark_m2m() {
+        return Err("DMA copies to PSRAM are wrong".into());
+    }
+    camera::csi_start();
+    sensor.stream(true)?;
+    STREAMING.store(true, SeqCst);
     // Next slice to process (number as in READY, wrapping); starts at the first frame boundary.
     let mut next: Option<u32> = None;
+    // Last time READY was seen to move (the stall watchdog).
+    let (mut last_ready, mut last_ready_at) = (READY.load(SeqCst), timer_now());
+    // Overload policy: a frame was torn, so the next one is skipped whole.
+    let mut rest = false;
     loop {
         if STOP_RECEIVER.swap(false, SeqCst) {
             log::warn!("TEST: stopping the receiver (the watchdog must restart it)");
@@ -940,13 +1407,24 @@ async fn camera_main(hw: CameraHw) -> Result<(), String> {
         }
         let ready = READY.load(SeqCst);
         let ahead = next.map_or(0, |n| ready.wrapping_sub(n) as i32);
+        if ready != last_ready {
+            (last_ready, last_ready_at) = (ready, timer_now());
+        }
         if ready == 0 || ahead <= 0 {
-            if !wait_ready(ready).await {
+            let copying = !frame.copier.idle() || !frame.capture.unpublished.is_empty() || frame.capture.event.is_some();
+            let left = (last_ready_at + STALL_US).saturating_sub(timer_now());
+            if !wait_ready(ready, if copying { left.min(COPY_POLL_US) } else { left.max(1) }).await {
+                frame.poll();
+                if timer_now() < last_ready_at + STALL_US {
+                    continue;
+                }
                 // Nothing for STALL_US: restart, and resume at the first slice after the restart.
                 if next.is_some_and(|n| n % S != 0) {
                     INCOMPLETE.fetch_add(1, SeqCst);
                 }
                 next = Some(restart_receiver(&mut sensor).await);
+                frame.copier.reset();
+                (last_ready, last_ready_at) = (READY.load(SeqCst), timer_now());
                 continue;
             }
             if next.is_none() {
@@ -956,11 +1434,18 @@ async fn camera_main(hw: CameraHw) -> Result<(), String> {
         }
         let n = next.unwrap();
         let k = (n % S) as usize;
+        let ready_at = READY_AT[n as usize % READY_SLOTS].load(SeqCst);
         if k == 0 {
-            frame.start();
+            START_LAG_MAX.fetch_max(ahead as u32, SeqCst);
+            if ahead as usize >= SKIP_LAG || core::mem::take(&mut rest) {
+                // Behind already: skip this frame whole, to catch up.
+                POLICY_SKIPS.fetch_add(1, SeqCst);
+                next = Some(n.wrapping_add(S));
+                continue;
+            }
+            frame.start(n / S, ready_at);
         }
         LAG_MAX.fetch_max(ahead as u32, SeqCst);
-        let ready_at = READY_AT[n as usize % READY_SLOTS].load(SeqCst);
         if ahead as usize >= SLOTS {
             // The DMA is already writing a later slice into this one's slot: drop the frame and
             // wait for the next frame that is not overwritten yet.
@@ -971,13 +1456,15 @@ async fn camera_main(hw: CameraHw) -> Result<(), String> {
         }
         process_slice(n, k, ready_at, &mut frame);
         if !frame.complete {
-            // Drop the rest of this frame and resynchronise on the first slice of the next one.
+            // Drop the rest of this frame and resynchronise on the first slice of the next one,
+            // which is skipped too, to catch up.
             INCOMPLETE.fetch_add(1, SeqCst);
+            rest = true;
             next = Some(n.wrapping_sub(k as u32).wrapping_add(S));
             continue;
         }
         if k == SLICES - 1 {
-            frame.finish();
+            frame.finish(ready_at);
         }
         next = Some(n.wrapping_add(1));
     }
@@ -1054,7 +1541,7 @@ fn clock_config_360() -> ClockConfig {
 }
 
 #[esp_rtos::main]
-async fn main(_spawner: Spawner) {
+async fn main(spawner: Spawner) {
     console::init_logger(log::LevelFilter::Info);
     let p = esp_hal::init(esp_hal::Config::default().with_cpu_clock(clock_config_360()));
     log::info!(
@@ -1089,11 +1576,17 @@ async fn main(_spawner: Spawner) {
         HEAP_BYTES + HEAP2_BYTES + HEAP3_BYTES
     );
 
+    // ---- PSRAM (rev v1.3: needs MPLL 400 MHz and the 200 MHz timing) ---------------------------
+    let psram = Psram::new(p.PSRAM, PsramConfig { timing: PsramTimingParams::MHZ_200, ..Default::default() });
+    let (psram_base, psram_size) = psram.raw_parts();
+    log::info!("PSRAM: {} MB at {psram_base:p}", psram_size >> 20);
+    core::mem::forget(psram);
+
     let timg0 = TimerGroup::new(p.TIMG0);
     esp_rtos::start(timg0.timer0, p.FROM_CPU_INTR0);
 
     // ---- The camera core ------------------------------------------------------------------------
-    let hw = CameraHw { i2c: p.I2C0, sda: p.GPIO7, scl: p.GPIO8 };
+    let hw = CameraHw { i2c: p.I2C0, sda: p.GPIO7, scl: p.GPIO8, psram_base, psram_size };
     let stack = unsafe { &mut *(&raw mut CAMERA_CORE_STACK) };
     esp_rtos::start_second_core(p.CPU_CTRL, p.FROM_CPU_INTR1, stack, move || {
         enable_pie();
@@ -1105,6 +1598,9 @@ async fn main(_spawner: Spawner) {
 
     while !STREAMING.load(SeqCst) {
         Timer::after(EDuration::from_millis(10)).await;
+    }
+    if let Some(at) = CAPTURE_TEST {
+        spawner.spawn(capture_test(at).expect("capture test"));
     }
     report_loop().await;
 }
@@ -1139,6 +1635,19 @@ async fn report_loop() -> ! {
         let busy_max = BUSY_MAX.swap(0, SeqCst);
         let encode_us = ENCODE_US.swap(0, SeqCst) / processed.max(1);
         let (start_max, replans) = (START_MAX.swap(0, SeqCst), REPLANS.swap(0, SeqCst));
+        let (policy_skips, start_lag_max) = (POLICY_SKIPS.swap(0, SeqCst), START_LAG_MAX.swap(0, SeqCst));
+        let (saved, copy_us) = (SAVED.swap(0, SeqCst), COPY_US.swap(0, SeqCst));
+        let copy_late = COPY_LATE.load(SeqCst);
+        let mode = match MODE.load(SeqCst) {
+            0 => "process",
+            2 => "capture raw",
+            3 => "capture processed",
+            4 => "capture both",
+            0x12 => "recorder raw",
+            0x13 => "recorder processed",
+            0x14 => "recorder both",
+            _ => "?",
+        };
         let stretch = STRETCH.load(SeqCst);
         (total_incomplete, total_skipped, total_torn) =
             (total_incomplete + incomplete, total_skipped + skipped, total_torn + torn);
@@ -1149,7 +1658,9 @@ async fn report_loop() -> ! {
         let (dma_errors, dma_flags, dma_multi) =
             (DMA_ERRORS.load(SeqCst), DMA_ERROR_FLAGS.load(SeqCst), DMA_MULTI.load(SeqCst));
         log::info!(
-            "{fps:6.1} fps | processed {processed}, dropped {incomplete} ({total_incomplete}) | \
+            "{fps:6.1} fps | {mode}: processed {processed}, saved {saved} ({} us/frame copying, {copy_late} late), \
+             dropped {incomplete} ({total_incomplete}), skipped at start {policy_skips} (start lag max {start_lag_max}), \
+             free slots {} | \
              slices skipped {skipped} ({total_skipped}), torn {torn} ({total_torn}), lag max {lag_max} | \
              latency us: wake max {wake_max}, slice avg {latency_avg} max {latency_max}, \
              frame avg {frame_latency_avg} max {frame_latency_max} | \
@@ -1157,6 +1668,8 @@ async fn report_loop() -> ! {
              start max {start_max} us ({replans} re-plans), \
              gray {gray_lo}..{gray_hi} | CSI errors {csi_errors} (0x{csi_flags:x}), DMA errors {dma_errors} \
              (0x{dma_flags:x}), late {dma_multi}, restarts {}",
+            copy_us / saved.max(1),
+            slots::free_count(),
             RESTARTS.load(SeqCst)
         );
         if DEBUG_DMA {
@@ -1189,6 +1702,313 @@ async fn report_loop() -> ! {
             PREVIEW_STATE.store(PREVIEW_IDLE, SeqCst);
         }
     }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Capture test (core 0).
+// ---------------------------------------------------------------------------------------------
+
+/// Send `cmd` and wait for the end of the capture (a recorder: frozen after `freeze_after`).
+async fn run_capture(cmd: Command, freeze_after: Option<EDuration>) -> CaptureDone {
+    COMMANDS.send(cmd).await;
+    if let Some(d) = freeze_after {
+        Timer::after(d).await;
+        COMMANDS.send(Command::Freeze).await;
+    }
+    EVENTS.receive().await
+}
+
+/// A saved frame, as found by `capture_slots` (headers are 2.6 KB: read them again when needed).
+#[derive(Clone, Copy)]
+struct Found {
+    slot: usize,
+    index: u32,
+    frame: u32,
+    flags: u8,
+    kind: u8,
+    version: u16,
+    t_first_us: u32,
+}
+
+/// The FULL slots of capture `id`, in capture order, after checking their headers. Logs what is
+/// wrong; returns the slots and whether all was well.
+async fn capture_slots(done: &CaptureDone, expected: u32) -> (alloc::vec::Vec<Found>, bool) {
+    let mut found: alloc::vec::Vec<Found> = alloc::vec::Vec::new();
+    for i in 0..slots::count() {
+        if slots::state(i) != slots::FULL {
+            continue;
+        }
+        if i % (PSRAM_BURST / slots::SLOT_HEADER) == 0 {
+            Timer::after(PSRAM_PAUSE).await;
+        }
+        let h = slots::read_header(i);
+        if h.magic == slots::MAGIC && h.capture == done.capture {
+            found.push(Found { slot: i, index: h.index, frame: h.frame, flags: h.flags, kind: h.kind, version: h.version, t_first_us: h.t_first_us });
+        }
+    }
+    found.sort_by_key(|f| f.index);
+    let mut ok = done.frames == expected && found.len() == expected as usize;
+    let mut follows = 0;
+    for (k, h) in found.iter().enumerate() {
+        ok &= h.index == k as u32 && h.kind == done.kind && h.version == slots::VERSION;
+        if k > 0 {
+            let prev = &found[k - 1];
+            let consecutive = h.frame == prev.frame.wrapping_add(1);
+            ok &= consecutive == (h.flags & slots::FLAG_FOLLOWS != 0);
+            follows += consecutive as u32;
+        }
+    }
+    let periods: alloc::vec::Vec<u32> = found.windows(2).map(|w| w[1].t_first_us.wrapping_sub(w[0].t_first_us)).collect();
+    log::info!(
+        "capture {}: {done:?}; {} slots found, frames {:?}..{:?}, {follows} consecutive pairs, frame periods us {:?}..{:?}: {}",
+        done.capture,
+        found.len(),
+        found.first().map(|f| f.frame),
+        found.last().map(|f| f.frame),
+        periods.iter().min(),
+        periods.iter().max(),
+        if ok { "OK" } else { "WRONG" }
+    );
+    (found, ok)
+}
+
+/// Temporal and fixed-pattern noise of the raw frames in `found`, over a 64 x 64 patch at the
+/// centre of the window and over the whole window.
+async fn raw_noise(found: &[Found]) {
+    let h0 = slots::read_header(found[0].slot);
+    let headers: alloc::vec::Vec<(usize, u32)> = found.iter().map(|f| (f.slot, h0.raw_bytes)).collect();
+    for (slot, bytes) in &headers {
+        slots::invalidate(*slot, slots::raw_offset(), *bytes as usize);
+    }
+    let (w, h) = (h0.width as usize, h0.height as usize);
+    let n = found.len() as f32;
+    for (label, x0, y0, pw, ph) in [("centre 64x64", w / 2 - 32, h / 2 - 32, 64, 64), ("whole window", 0, 0, w, h)] {
+        let (mut sum_var, mut sum_mean, mut sum_mean2) = (0.0f64, 0.0f64, 0.0f64);
+        for y in y0..y0 + ph {
+            if (y - y0) % (PSRAM_BURST / (pw * found.len())).max(1) == 0 {
+                Timer::after(PSRAM_PAUSE).await;
+            }
+            for x in x0..x0 + pw {
+                let (mut s, mut s2) = (0.0f32, 0.0f32);
+                for (slot, _) in &headers {
+                    let v = slots::raw(*slot, &h0)[y * w + x] as f32;
+                    s += v;
+                    s2 += v * v;
+                }
+                let mean = s / n;
+                sum_var += ((s2 / n - mean * mean) * n / (n - 1.0)) as f64;
+                sum_mean += mean as f64;
+                sum_mean2 += (mean * mean) as f64;
+            }
+        }
+        let px = (pw * ph) as f64;
+        let temporal = (sum_var / px) as f32;
+        let mean = (sum_mean / px) as f32;
+        // Spread of the per-pixel means, less what the temporal noise leaves in a mean of n.
+        let spatial = ((sum_mean2 / px) as f32 - mean * mean - temporal / n).max(0.0);
+        log::info!(
+            "raw noise, {label}, {} frames: mean level {mean:.1}, temporal sigma {:.2}, spatial sigma (scene + fixed pattern) {:.2}",
+            found.len(),
+            temporal.sqrt(),
+            spatial.sqrt()
+        );
+    }
+}
+
+/// Compare each saved frame's rectangles with the scalar reference run on its saved raw frame.
+fn check_processed_against_raw(found: &[Found]) -> usize {
+    let mut total = 0;
+    for f in found {
+        let (slot, h) = (&f.slot, slots::read_header(f.slot));
+        slots::invalidate(*slot, slots::raw_offset(), (h.proc_offset + h.proc_bytes) as usize - slots::raw_offset());
+        let (raw, out) = (slots::raw(*slot, &h), slots::processed(*slot, &h));
+        let (t, mut mismatches, mut offset) = (Instant::now(), 0, 0);
+        for r in h.rects() {
+            for j in 0..r.h as usize {
+                for i in 0..r.w as usize {
+                    let got = out[offset + j * r.w as usize + i];
+                    let expected = rects::reference_pixel(raw, h.width as usize, r, i, j, &h.params);
+                    if got != expected {
+                        if mismatches < 4 {
+                            log::error!("slot {slot} {r:?} ({i}, {j}): {:?} instead of {:?}", rects::decode(got), rects::decode(expected));
+                        }
+                        mismatches += 1;
+                    }
+                }
+            }
+            offset += r.pixels();
+        }
+        log::info!(
+            "slot {slot} (frame {}): {} processed pixels vs the reference on its raw frame: {mismatches} differ ({} ms)",
+            h.frame,
+            offset,
+            t.elapsed().as_millis()
+        );
+        total += mismatches;
+    }
+    total
+}
+
+/// Preview of a saved frame: the raw image and the rectangles' gray levels.
+fn print_slot_preview(slot: usize) {
+    let h = &slots::read_header(slot);
+    slots::invalidate(slot, slots::raw_offset(), slots::slot_bytes() - slots::raw_offset());
+    let mut raw: PreviewSamples = [OUTSIDE; PREVIEW_COLS * PREVIEW_ROWS];
+    let mut gray: PreviewSamples = [OUTSIDE; PREVIEW_COLS * PREVIEW_ROWS];
+    for r in 0..PREVIEW_ROWS {
+        for c in 0..PREVIEW_COLS {
+            let (x, y) = (preview_x(c), preview_y(r));
+            if h.raw_bytes > 0 {
+                raw[r * PREVIEW_COLS + c] = slots::raw(slot, h)[y * h.width as usize + x].min(OUTSIDE - 1);
+            }
+            if h.proc_bytes > 0 {
+                let mut offset = 0;
+                for q in h.rects() {
+                    if let Some(o) = q.index_of(x, y) {
+                        gray[r * PREVIEW_COLS + c] = rects::gray(slots::processed(slot, h)[offset + o]);
+                    }
+                    offset += q.pixels();
+                }
+            }
+        }
+    }
+    if h.raw_bytes > 0 {
+        print_preview(&alloc::format!("slot {slot} raw (frame {})", h.frame), &raw, 255);
+    }
+    if h.proc_bytes > 0 {
+        print_preview(&alloc::format!("slot {slot} rects gray (frame {})", h.frame), &gray, 15);
+    }
+}
+
+fn release_all(found: &[Found]) {
+    for f in found {
+        slots::release(f.slot);
+    }
+}
+
+/// The capture modes end to end, from core 0, while the report runs.
+#[embassy_executor::task]
+async fn capture_test(at_report: u32) {
+    Timer::after(EDuration::from_secs(at_report as u64)).await;
+    log::info!("CAPTURE TEST: {} slots of {} KB", slots::count(), slots::slot_bytes() / 1024);
+    let mut all_ok = true;
+
+    // 1. Raw: 10 consecutive frames, no processing meanwhile; noise.
+    let done = run_capture(Command::Capture { kind: KIND_RAW, frames: 10 }, None).await;
+    let (found, ok) = capture_slots(&done, 10).await;
+    all_ok &= ok && done.gaps == 0;
+    if !found.is_empty() {
+        raw_noise(&found).await;
+        print_slot_preview(found[0].slot);
+    }
+    release_all(&found);
+    Timer::after(EDuration::from_secs(2)).await;
+
+    // 2. Processed: 10 frames.
+    let done = run_capture(Command::Capture { kind: KIND_PROCESSED, frames: 10 }, None).await;
+    let (found, ok) = capture_slots(&done, 10).await;
+    all_ok &= ok;
+    if let Some(f) = found.first() {
+        print_slot_preview(f.slot);
+    }
+    release_all(&found);
+    Timer::after(EDuration::from_secs(2)).await;
+
+    // 3. Both: 5 frames, the processed output checked against the reference on the raw frame.
+    let done = run_capture(Command::Capture { kind: KIND_RAW | KIND_PROCESSED, frames: 5 }, None).await;
+    let (found, ok) = capture_slots(&done, 5).await;
+    all_ok &= ok && check_processed_against_raw(&found) == 0;
+    release_all(&found);
+    Timer::after(EDuration::from_secs(2)).await;
+
+    // 4. Recorder of 30 processed frames, frozen after 1 s.
+    let done = run_capture(Command::Recorder { kind: KIND_PROCESSED, frames: 30 }, Some(EDuration::from_secs(1))).await;
+    let (found, ok) = capture_slots(&done, 30).await;
+    all_ok &= ok && done.gaps == 0;
+    release_all(&found);
+    Timer::after(EDuration::from_secs(2)).await;
+
+    // 5. Pool limit: more raw frames than slots.
+    let n = slots::count() as u32;
+    let done = run_capture(Command::Capture { kind: KIND_RAW, frames: n + 5 }, None).await;
+    let (found, ok) = capture_slots(&done, n).await;
+    all_ok &= ok && done.out_of_slots;
+    release_all(&found);
+
+    log::info!("CAPTURE TEST {}", if all_ok { "PASSED" } else { "FAILED" });
+
+    if STRESS_TEST {
+        stress_test().await;
+    }
+}
+
+/// How much core 0's memory traffic slows the camera core (see `STRESS_TEST`), 3 s each:
+/// streaming reads of PSRAM, cache invalidations of 8 MB, streaming reads of internal RAM, PSRAM
+/// reads throttled to 64 KB per 10 ms, computing in cache.
+async fn stress_test() {
+    Timer::after(EDuration::from_secs(2)).await;
+    log::info!("STRESS: core 0 reads PSRAM (8 MB, one word per 64-byte line) for 3 s");
+    let base = slots::ptr(0) as *const u32;
+    let t = Instant::now();
+    let (mut sum, mut passes) = (0u32, 0u32);
+    while t.elapsed().as_millis() < 3000 {
+        for i in (0..(8 << 20) / 4).step_by(16) {
+            sum = sum.wrapping_add(unsafe { ptr::read_volatile(base.add(i)) });
+        }
+        passes += 1;
+        Timer::after(EDuration::from_micros(1)).await;
+    }
+    log::info!("STRESS: {passes} passes ({} MB/s); core 0 invalidates 8 MB of cache (L1 + L2) repeatedly for 3 s", passes * 8 * 1000 / 3000);
+    Timer::after(EDuration::from_secs(1)).await;
+    let t = Instant::now();
+    let mut ops = 0u32;
+    while t.elapsed().as_millis() < 3000 {
+        let t1 = Instant::now();
+        camera::cache_invalidate_l1_l2(base.cast(), 8 << 20);
+        if ops == 0 {
+            log::info!("STRESS: one 8 MB invalidation takes {} us", t1.elapsed().as_micros());
+        }
+        ops += 1;
+        Timer::after(EDuration::from_micros(1)).await;
+    }
+    log::info!("STRESS: {ops} invalidations; core 0 streams through 256 KB of internal RAM for 3 s");
+    Timer::after(EDuration::from_secs(1)).await;
+    let base = (&raw const HEAP_MEM).cast::<u32>();
+    let t = Instant::now();
+    let mut passes = 0u32;
+    while t.elapsed().as_millis() < 3000 {
+        for i in (0..(256 << 10) / 4).step_by(16) {
+            sum = sum.wrapping_add(unsafe { ptr::read_volatile(base.add(i)) });
+        }
+        passes += 1;
+        Timer::after(EDuration::from_micros(1)).await;
+    }
+    log::info!("STRESS: {passes} passes ({} MB/s)", passes as u64 * 256 * 1000 / 1024 / 3000);
+    Timer::after(EDuration::from_secs(1)).await;
+    log::info!("STRESS: core 0 reads PSRAM throttled (64 KB, then 10 ms pause) for 3 s");
+    let base = slots::ptr(0) as *const u32;
+    let t = Instant::now();
+    let mut chunks = 0u32;
+    while t.elapsed().as_millis() < 3000 {
+        let off = (chunks as usize % 128) * (64 << 10) / 4;
+        for i in (0..(64 << 10) / 4).step_by(16) {
+            sum = sum.wrapping_add(unsafe { ptr::read_volatile(base.add(off + i)) });
+        }
+        chunks += 1;
+        Timer::after(EDuration::from_millis(10)).await;
+    }
+    log::info!("STRESS: {chunks} chunks ({} KB/s)", chunks * 64 * 1000 / 3000);
+    Timer::after(EDuration::from_secs(1)).await;
+    log::info!("STRESS: core 0 computes from internal RAM for 3 s ({sum:x})");
+    let t = Instant::now();
+    let buf = alloc::vec![1u32; 4096];
+    while t.elapsed().as_millis() < 3000 {
+        for &v in &buf {
+            sum = sum.wrapping_mul(31).wrapping_add(v);
+        }
+        Timer::after(EDuration::from_micros(1)).await;
+    }
+    log::info!("STRESS done ({sum:x})");
 }
 
 /// Low-resolution ASCII rendering, for checking the image over a serial console: values 0..full

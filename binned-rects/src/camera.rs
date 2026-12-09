@@ -628,6 +628,7 @@ pub fn csi_init(cfg: &CsiConfig) -> Result<(), &'static str> {
     csi_host_init(cfg.lanes, cfg.lane_mbps)?;
     csi_bridge_init(cfg.width, cfg.height, cfg.burst_words, cfg.block_bursts);
     dma_init();
+    m2m_init();
     csi_host_enable_errors();
     isp_bypass_init(cfg.width, cfg.height, cfg.line_sync, cfg.isp_div);
     Ok(())
@@ -654,6 +655,7 @@ pub fn bridge_debug() -> (u32, u32) {
 // ---------------------------------------------------------------------------------------------
 
 const CACHE_MAP_L1_DCACHE: u32 = 1 << 4;
+const CACHE_MAP_L2_CACHE: u32 = 1 << 5;
 
 unsafe extern "C" {
     fn Cache_Invalidate_Addr(map: u32, addr: u32, size: u32) -> i32;
@@ -666,6 +668,25 @@ pub fn cache_invalidate(addr: *const u8, len: usize) {
     unsafe { Cache_Invalidate_Addr(CACHE_MAP_L1_DCACHE, addr as u32, len as u32) };
 }
 
+/// Write dirty lines back to memory through L1 and L2 (PSRAM: for a DMA or the other core).
+#[inline(always)]
+pub fn cache_writeback_l1_l2(addr: *const u8, len: usize) {
+    unsafe { Cache_WriteBack_Addr(CACHE_MAP_L1_DCACHE | CACHE_MAP_L2_CACHE, addr as u32, len as u32) };
+}
+
+/// Drop the cached lines of a range in L1 and L2, without writing them back (PSRAM written by a
+/// DMA: the range must hold no dirty lines).
+#[inline(always)]
+pub fn cache_invalidate_l1_l2(addr: *const u8, len: usize) {
+    unsafe { Cache_Invalidate_Addr(CACHE_MAP_L1_DCACHE | CACHE_MAP_L2_CACHE, addr as u32, len as u32) };
+}
+
+/// Write dirty lines of a range back to memory (L1 only: internal RAM, for a DMA to read).
+#[inline(always)]
+pub fn cache_writeback(addr: *const u8, len: usize) {
+    unsafe { Cache_WriteBack_Addr(CACHE_MAP_L1_DCACHE, addr as u32, len as u32) };
+}
+
 /// Write dirty lines back to memory, then drop them.
 #[inline(always)]
 pub fn cache_writeback_invalidate(addr: *const u8, len: usize) {
@@ -673,4 +694,108 @@ pub fn cache_writeback_invalidate(addr: *const u8, len: usize) {
         Cache_WriteBack_Addr(CACHE_MAP_L1_DCACHE, addr as u32, len as u32);
         Cache_Invalidate_Addr(CACHE_MAP_L1_DCACHE, addr as u32, len as u32);
     }
+}
+
+// ---------------------------------------------------------------------------------------------
+// DW-GDMA channel 1: memory -> memory copies (internal RAM -> PSRAM slots), as linked-list chains
+// of single blocks. The controller is reset by `csi_init` (`dma_init`), which also configures
+// this channel again (`m2m_init`): a chain in flight then is lost (restart it).
+// ---------------------------------------------------------------------------------------------
+
+const CH1: usize = DMAC + 0x200;
+const CH1_CFG0: usize = CH1 + 0x20;
+const CH1_CFG1: usize = CH1 + 0x24;
+const CH1_LLP0: usize = CH1 + 0x28;
+const CH1_INTSTATUS_ENABLE0: usize = CH1 + 0x80;
+const CH1_INTSTATUS0: usize = CH1 + 0x88;
+const CH1_INTSIGNAL_ENABLE0: usize = CH1 + 0x90;
+const CH1_INTCLEAR0: usize = CH1 + 0x98;
+/// Both sides memory (master 1), incrementing, 64-bit wide, bursts of 16 items.
+const M2M_CTL0: u32 = (1 << 0) | (1 << 2) | (0 << 4) | (0 << 6) | (3 << 8) | (3 << 11) | (3 << 14) | (3 << 18);
+const CTL1_LLI_LAST: u32 = 1 << 30;
+
+/// Link-list items of one chain.
+pub const M2M_ITEMS: usize = 32;
+static mut M2M_LLIS: [Lli; M2M_ITEMS] = [Lli {
+    sar: [0; 2],
+    dar: [0; 2],
+    block_ts: 0,
+    _r0: 0,
+    llp: [0; 2],
+    ctl: [0; 2],
+    sstat: 0,
+    dstat: 0,
+    status: [0; 2],
+    _r1: [0; 2],
+}; M2M_ITEMS];
+
+fn m2m_lli_nc(i: usize) -> *mut Lli {
+    unsafe { ((&raw mut M2M_LLIS[i]) as usize + NON_CACHE_OFFSET) as *mut Lli }
+}
+
+/// One copy: `len` bytes (a multiple of 8, addresses 8-byte aligned).
+#[derive(Clone, Copy, Debug)]
+pub struct M2mCopy {
+    pub src: *const u8,
+    pub dst: *mut u8,
+    pub len: usize,
+}
+
+fn m2m_init() {
+    wr(DMAC_CHEN0, 0x200); // channel 1 disabled (write-enable bit 9)
+    wr(CH1_CFG0, 0b1111); // linked-list multi-block on both sides
+    let cfg1 = 0 // tt_fc: memory to memory, the controller is the flow controller
+        | (1 << 3) | (1 << 4) // software handshakes (unused for memory)
+        | (0 << 17) // priority below the camera's channel 0
+        | (4 << 23) | (4 << 27);
+    wr(CH1_CFG1, cfg1);
+    wr(CH1_INTSTATUS_ENABLE0, 0x003f_7fe3);
+    wr(CH1_INTSIGNAL_ENABLE0, 0); // polled
+    wr(CH1_INTCLEAR0, u32::MAX);
+}
+
+/// Start a chain of `copies` (at most `M2M_ITEMS`) on channel 1, which must be idle.
+pub fn m2m_start(copies: impl Iterator<Item = M2mCopy>) -> usize {
+    let mut n = 0;
+    for (i, c) in copies.take(M2M_ITEMS).enumerate() {
+        let item = Lli {
+            sar: [c.src as u32, 0],
+            dar: [c.dst as u32, 0],
+            block_ts: (c.len / 8 - 1) as u32,
+            _r0: 0,
+            llp: [(unsafe { (&raw const M2M_LLIS[(i + 1).min(M2M_ITEMS - 1)]) as u32 }) | 1, 0],
+            ctl: [M2M_CTL0, CTL1 | CTL1_LLI_VALID],
+            sstat: 0,
+            dstat: 0,
+            status: [0; 2],
+            _r1: [0; 2],
+        };
+        unsafe { ptr::write_volatile(m2m_lli_nc(i), item) };
+        n = i + 1;
+    }
+    if n == 0 {
+        return 0;
+    }
+    unsafe {
+        let last = m2m_lli_nc(n - 1);
+        let ctl1 = ptr::read_volatile(&raw const (*last).ctl[1]);
+        ptr::write_volatile(&raw mut (*last).ctl[1], ctl1 | CTL1_LLI_LAST);
+    }
+    wr(CH1_INTCLEAR0, u32::MAX);
+    wr(CH1_LLP0, unsafe { (&raw const M2M_LLIS[0]) as u32 } | 1);
+    wr(CH1_LLP0 + 4, 0);
+    wr(DMAC_CHEN0, 0x202);
+    n
+}
+
+/// True while channel 1 runs a chain.
+pub fn m2m_busy() -> bool {
+    rd(DMAC_CHEN0) & 2 != 0
+}
+
+/// Channel 1's interrupt status (the error bits: 0x003f_7fe0), cleared.
+pub fn m2m_take_status() -> u32 {
+    let st = rd(CH1_INTSTATUS0);
+    wr(CH1_INTCLEAR0, st);
+    st
 }
