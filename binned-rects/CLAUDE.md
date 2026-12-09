@@ -77,9 +77,10 @@ user's call (ota-test protocol integration, real edge detection, companding retu
 
 ## New traps
 - Edge detection cost (step 8): ~1.17 ms per frame fixed (59 rects: PIE masks ~1 ms, the rest
-  per rect), plus ~1.8 us per edgel (scalar chaining: ~350 instructions per edgel at IPC ~0.5;
-  floats vs integers and opt-level 3 vs "s" made no difference). Too much for the camera core at
-  137 fps; core 0 ~76% at ~2200 edgels. `edges::PROFILE_PHASES` turns on the phase counters.
+  per rect), plus ~1.5 us per edgel (scalar chaining: ~280 instructions per edgel at IPC ~0.5;
+  floats vs integers, opt-level 3 vs "s", a branchless neighbour mask and inlining `join` made no
+  difference or were slower). Too much for the camera core at 137 fps; core 0 ~64% at ~2260
+  edgels (4.7 ms per frame). `edges::PROFILE_PHASES` turns on the phase counters.
 - memset/memcpy link to the ROM's (0x4fc0_02xx): ~700 B of `fill`s and array zeroing per rect in
   the edge detector cost ~1400 cycles per rect; removing them (row tags for the label rows, border
   rows zeroed by the PIE kernel, a kept `found`) saved ~80k cycles per frame. Avoid small

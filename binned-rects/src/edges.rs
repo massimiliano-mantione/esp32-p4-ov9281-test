@@ -21,7 +21,7 @@
 //!    whose gradient direction is within the link angle (`link_cos`) of its own, and it merges two
 //!    such chains if they are compatible with each other. Integers only: directions in 1/256
 //!    turns, an edgel's from a table on its two q values, a chain's from its gradient sums
-//!    (`Tables::dir`, refreshed at 1, 2, 4, 8, then every 16 edgels, and at merges). So a chain
+//!    (`Tables::dir`, refreshed at 2, 4, 8, then every 16 edgels, and at merges). So a chain
 //!    has one gradient direction and polarity: curves split where they turn, zigzags never link.
 //!    Each chain keeps moments (position, gradient, magnitude), its extreme points and the gray
 //!    levels sampled on both sides (`side_px` away along the gradient).
@@ -225,9 +225,14 @@ impl Tables {
     fn dir(&self, gx: i32, gy: i32) -> u8 {
         let mut m = gx.unsigned_abs().max(gy.unsigned_abs());
         let mut s = 0;
+        // Shifts that keep m >= 32, then single steps (at most 5): the smallest s with m >> s < 32.
         if m >= 1 << 15 {
             m >>= 10;
             s = 10;
+        }
+        if m >= 1 << 10 {
+            m >>= 5;
+            s += 5;
         }
         while m >= 32 {
             m >>= 1;
@@ -526,7 +531,8 @@ struct Chain {
     x1: u16,
     y0: u16,
     y1: u16,
-    /// Direction of (gx, gy), refreshed at n = 1, 2, 4, 8, then every 16 edgels, and at merges.
+    /// Direction of (gx, gy): the first edgel's, refreshed at n = 2, 4, 8, then every 16 edgels,
+    /// and at merges.
     dir: u8,
 }
 
@@ -739,12 +745,17 @@ impl EdgeDetector {
                     // Unrolled: most labels are NONE (one load, compare and branch each).
                     let mut joined = NONE;
                     let mut last = NONE;
+                    // `last`: the chain label seen last (the same chain is often several
+                    // neighbours, also across the two rows).
                     macro_rules! visit {
                         ($c:expr, $tag:expr) => {
                             let c = $c;
-                            if c & 0xFF00 == $tag && c != last {
-                                last = c;
-                                joined = visit(chains, parent, c & 0xFF, joined, d, link, tables);
+                            if c & 0xFF00 == $tag && c & 0xFF != last {
+                                last = c & 0xFF;
+                                let r = find(parent, last);
+                                if r != joined {
+                                    joined = join(chains, parent, r, joined, d, link, tables);
+                                }
                             }
                         };
                     }
@@ -759,37 +770,58 @@ impl EdgeDetector {
                     }
                     let _ = last;
                     let (x, y) = (i as u16, j as u16);
-                    if joined == NONE {
+                    let (xu, yu) = (i as u32, j as u32);
+                    let fresh = joined == NONE;
+                    if fresh {
                         if n_chains >= MAX_CHAINS {
                             stats.dropped += 1;
                             continue;
                         }
                         joined = n_chains as u16;
+                        // From the edgel's own values: a literal with zero fields became a memset
+                        // (from ROM, slow).
+                        let chain = Chain {
+                            n: 1,
+                            sx: xu,
+                            sy: yu,
+                            sxx: xu * xu,
+                            syy: yu * yu,
+                            sxy: xu * yu,
+                            gx,
+                            gy,
+                            mag,
+                            x0: x,
+                            x1: x,
+                            y0: y,
+                            y1: y,
+                            dir: d,
+                        };
                         unsafe {
-                            *chains.add(n_chains) = Chain { x0: x, x1: x, y0: y, y1: y, dir: d, ..Chain::default() };
+                            chains.add(n_chains).write(chain);
                             *parent.add(n_chains) = joined;
                         }
                         n_chains += 1;
                     }
                     unsafe { *cp.add(i + 2) = tc | joined };
-                    let c = unsafe { &mut *chains.add(joined as usize) };
-                    let (xu, yu) = (i as u32, j as u32);
-                    c.n += 1;
-                    c.sx += xu;
-                    c.sy += yu;
-                    c.sxx += xu * xu;
-                    c.syy += yu * yu;
-                    c.sxy += xu * yu;
-                    c.gx += gx;
-                    c.gy += gy;
-                    c.mag += mag;
-                    if c.n & 15 == 0 || c.n & (c.n - 1) == 0 {
-                        c.dir = tables.dir(c.gx, c.gy);
+                    if !fresh {
+                        let c = unsafe { &mut *chains.add(joined as usize) };
+                        c.n += 1;
+                        c.sx += xu;
+                        c.sy += yu;
+                        c.sxx += xu * xu;
+                        c.syy += yu * yu;
+                        c.sxy += xu * yu;
+                        c.gx += gx;
+                        c.gy += gy;
+                        c.mag += mag;
+                        if c.n & 15 == 0 || c.n & (c.n - 1) == 0 {
+                            c.dir = tables.dir(c.gx, c.gy);
+                        }
+                        // Rows come in order: y0 is set at creation (merges take the minimum).
+                        c.x0 = c.x0.min(x);
+                        c.x1 = c.x1.max(x);
+                        c.y1 = y;
                     }
-                    // Rows come in order: y0 is set at creation (merges take the minimum).
-                    c.x0 = c.x0.min(x);
-                    c.x1 = c.x1.max(x);
-                    c.y1 = y;
                 }
             }
         }
@@ -930,15 +962,11 @@ fn compute_masks(out: &[u16], layout: &MapLayout, t: u8, map: &mut [u8], mask: &
     reference_masks(out, layout, t, map, mask)
 }
 
-/// An edgel (direction `d`) meets the labelled neighbour `c`: returns the chain it joins so far
-/// (`joined`, NONE if none yet), merging `c`'s chain into it if both are compatible.
+/// An edgel (direction `d`) meets a neighbour of chain `r` (a root, not `joined`): returns the
+/// chain it joins so far (`joined`, NONE if none yet), merging `r` into it if both are compatible.
 #[inline(never)]
-unsafe fn visit(chains: *mut Chain, parent: *mut u16, c: u16, joined: u16, d: u8, link: u8, tables: &Tables) -> u16 {
+unsafe fn join(chains: *mut Chain, parent: *mut u16, r: u16, joined: u16, d: u8, link: u8, tables: &Tables) -> u16 {
     unsafe {
-        let r = find(parent, c);
-        if r == joined {
-            return joined;
-        }
         let cd = (*chains.add(r as usize)).dir;
         if dir_diff(d, cd) > link {
             return joined;
