@@ -185,6 +185,8 @@ const CAPTURE_TEST: Option<u32> = None;
 const DUMP_TEST: Option<u32> = Some(3);
 const DUMP_RAW_FRAMES: u32 = 16;
 const DUMP_BOTH_FRAMES: u32 = 3;
+/// Times each capture is dumped (more than once: longer runs for measuring the dump's effect).
+const DUMP_REPEAT: u32 = 1;
 /// Console baud rate, set at start-up (the bootloader's 115200 is ~11 KB/s: 16 s per raw frame).
 /// `scratchpad/run.sh` monitors at this rate.
 const CONSOLE_BAUD: u32 = 4_000_000;
@@ -1334,13 +1336,13 @@ unsafe impl Send for CameraHw {}
 /// The camera core: set-up, self-test and benchmark, then the slice loop (never returns unless
 /// the set-up fails or `SWEEP` is on).
 #[embassy_executor::task]
-async fn camera_task(hw: CameraHw) {
-    if let Err(e) = camera_main(hw).await {
+async fn camera_task(hw: CameraHw, spawner: Spawner) {
+    if let Err(e) = camera_main(hw, spawner).await {
         log::error!("camera failed: {e}\n{}", esp_alloc::HEAP.stats());
     }
 }
 
-async fn camera_main(hw: CameraHw) -> Result<(), String> {
+async fn camera_main(hw: CameraHw, spawner: Spawner) -> Result<(), String> {
     // ---- Rectangle encoder, self-test, benchmarks ---------------------------------------------
     check_rect_encoder();
     if let Some([bin1, bin2, hpass, encode]) = rects::kernel_cycles(200, now_us, esp_hal::clock::cpu_clock().as_mhz()) {
@@ -1455,7 +1457,8 @@ async fn camera_main(hw: CameraHw) -> Result<(), String> {
         offset += r.pixels();
     }
 
-    let mut frame = FrameState {
+    // Boxed: the task gets a pointer (moving the state itself would take ~10 KB of stack, twice).
+    let frame = alloc::boxed::Box::new(FrameState {
         complete: false,
         in_progress: false,
         frames: 0,
@@ -1474,13 +1477,27 @@ async fn camera_main(hw: CameraHw) -> Result<(), String> {
         edge_us: 0,
         want_preview: false,
         preview: Preview::new(),
-    };
+    });
     if !benchmark_m2m() {
         return Err("DMA copies to PSRAM are wrong".into());
     }
     camera::csi_start();
     sensor.stream(true)?;
     STREAMING.store(true, SeqCst);
+    // The steady state runs as a task of its own, with the frame state boxed: the set-up's
+    // future then does not hold the frame state (11.9 KB -> 0.5 KB of static task storage).
+    spawner.spawn(slice_task(frame, sensor).map_err(|e| alloc::format!("slice task: {e:?}"))?);
+    Ok(())
+}
+
+#[embassy_executor::task]
+async fn slice_task(frame: alloc::boxed::Box<FrameState>, mut sensor: Sensor<'static>) {
+    slice_loop(frame, &mut sensor).await
+}
+
+/// The camera core's steady state: wait for slices, process them, apply the overload policy and
+/// the stall watchdog.
+async fn slice_loop(mut frame: alloc::boxed::Box<FrameState>, sensor: &mut Sensor<'_>) -> ! {
     // Next slice to process (number as in READY, wrapping); starts at the first frame boundary.
     let mut next: Option<u32> = None;
     // Last time READY was seen to move (the stall watchdog).
@@ -1509,7 +1526,7 @@ async fn camera_main(hw: CameraHw) -> Result<(), String> {
                 if next.is_some_and(|n| n % S != 0) {
                     INCOMPLETE.fetch_add(1, SeqCst);
                 }
-                next = Some(restart_receiver(&mut sensor).await);
+                next = Some(restart_receiver(sensor).await);
                 frame.copier.reset();
                 (last_ready, last_ready_at) = (READY.load(SeqCst), timer_now());
                 continue;
@@ -1684,7 +1701,7 @@ async fn main(spawner: Spawner) {
         enable_pie();
         static EXECUTOR: StaticCell<Executor> = StaticCell::new();
         EXECUTOR.init(Executor::new()).run(|spawner| {
-            spawner.spawn(camera_task(hw).expect("camera task"));
+            spawner.spawn(camera_task(hw, spawner).expect("camera task"));
         });
     });
 
@@ -2126,8 +2143,10 @@ async fn dump_test(at_report: u32) {
         let (found, ok) = capture_slots(&done, frames).await;
         all_ok &= ok;
         let (t, bytes) = (Instant::now(), dump::BYTES.load(SeqCst));
-        for f in &found {
-            dump::dump_slot(f.slot).await;
+        for _ in 0..DUMP_REPEAT {
+            for f in &found {
+                dump::dump_slot(f.slot).await;
+            }
         }
         let (ms, bytes) = (t.elapsed().as_millis().max(1), dump::BYTES.load(SeqCst) - bytes);
         log::info!(

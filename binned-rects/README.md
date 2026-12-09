@@ -436,6 +436,30 @@ the cache at the console's pace (~300 KB/s, in 768-byte bursts).
 
 - Even sparse PSRAM reads through the cache by core 0 tear frames. The step-5 rule ("throttle
   to 64 KB per 10 ms") was too weak.
+- Confirmed again after the revert (run step7-h): DMA reads, 0 torn frames, 19 of 19 slots,
+  0 reference mismatches.
+- **Why reads from internal RAM don't hurt, but PSRAM reads through the cache do.** I first
+  suspected instruction fetch: the camera core's code runs from flash through the same cache.
+  Experiment: the whole hot path in internal RAM (an esp-hal `rwtext_hook.x`, ~39 KB of `.rwtext`: the
+  slice task, the encoder, the PIE kernels, the DMA handler, the executor, timer and lock code),
+  then the CPU-read dump, 3 times over (41 s).
+  - **Result: 17 torn frames, the same rate as with the code in flash.** The lag rose from 12 to
+    14–15 slices (16 = torn), and the slowest slice from ~355 to 500–790 µs. Average load was
+    unchanged: core 1 was stalled now and then, not slowed throughout.
+  - **Cause, according to ESP-IDF's P4 cache code:** each core has its own L1 instruction cache
+    (`Cache_*_L1_CORE0_ICache`…), but there is one L1 data cache for both cores
+    (`Cache_*_L1_DCache_*`, no core id), and internal RAM is also reached through it
+    (`SOC_CACHE_INTERNAL_MEM_VIA_L1CACHE`). Every data access of the camera core, slices and
+    encoder buffers included, goes through the cache that core 0's PSRAM misses occupy.
+  - **This explains all the measurements so far:**
+    - core 0's internal-RAM misses are short, so they are harmless;
+    - core 0's PSRAM misses are long, so they stall core 1;
+    - a DMA doesn't use the cache, so it is harmless.
+  - Reverted and removed: it cost ~36 KB of heap and changed no timing (kernel cycles within 0.6
+    per 8 lanes).
+  - What remains from the experiment: the steady state is now its own task (`slice_task`), with
+    the frame state boxed. The camera task's static future shrank from 11.9 KB to 0.5 KB; the main
+    stack grew from 17.7 to 23 KB.
 - Channel 2 is configured anew for every block (`camera::m2m2_*`), because `csi_init` resets the
   whole controller. A read in flight during a receiver restart times out and is retried.
 

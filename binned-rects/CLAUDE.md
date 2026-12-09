@@ -10,7 +10,9 @@ user's call (ota-test protocol integration, real edge detection, companding retu
 - Core 0 `#[esp_rtos::main]`: clocks (MPLL 400), heaps, `esp_rtos::start`, starts core 1
   (`start_second_core`: PIE on, Embassy executor, `camera_task`), waits for `STREAMING`, then
   `report_loop` (1 s Ticker, preview every 10 s via `PREVIEW_STATE`). No watchdog loop here.
-- Core 1 `camera_task` -> `camera_main`: rectangle encoder self-test, kernel cycles, benchmarks
+- Core 1 `camera_task(hw, spawner)` -> `camera_main` (set-up), which spawns `slice_task` (the
+  steady state, `slice_loop`, with the boxed `FrameState`, which keeps the set-up's static future
+  small). Set-up in `camera_main`: rectangle encoder self-test, kernel cycles, benchmarks
   (the other bin choice first, dropped: both do not fit), LDO, sensor, binds `on_dma`/`on_csi_error`
   (bound on core 1 = routed to core 1), `configure_sensor` + `start_receiver` + stream, then the
   slice loop: `wait_ready` (SLICE_WAKER, 50 ms timeout -> `restart_receiver`, READY renumbered to a
@@ -72,7 +74,10 @@ user's call (ota-test protocol integration, real edge detection, companding retu
 - Scalar loops over encoder outputs cost ~28 cycles/px even cache-hot: per-pixel work on a whole
   frame must be PIE.
 - Core 0 reading PSRAM through the cache disturbs the camera core: streaming (~120 MB/s) stalls
-  it, and even ~300 KB/s in small bursts tears ~1 frame every 3 s (step 7). Bulk slot reads on
+  it, and even ~300 KB/s in small bursts tears ~1 frame every 3 s (step 7). Cause: the L1 data
+  cache is shared by both cores (internal RAM goes through it too), so core 0's slow PSRAM
+  misses stall core 1's data accesses. Moving the camera core's code to RAM (tried with an esp-hal
+  rwtext hook, removed) did not help. Bulk slot reads on
   core 0 go by DMA channel 2 (`dump::dma_read`). The capture test's CPU reads (headers, noise,
   reference check, slot preview) still tear the odd frame: test code only. Internal-RAM traffic
   and cache invalidations are harmless.

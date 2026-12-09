@@ -22,6 +22,10 @@ use crate::slots::{self, SlotHeader};
 /// reading PSRAM through the cache tears camera-core frames, even at the console's pace.
 const BLOCK: usize = 16 * CHUNK;
 
+/// Read slots by DMA (true) or by the CPU through the cache (false: for comparisons only, it
+/// tears camera-core frames: the L1 data cache is shared by both cores).
+pub const READ_DMA: bool = true;
+
 /// Whole cache lines, so that invalidating the buffer touches nothing else.
 #[repr(C, align(64))]
 struct Block([u8; BLOCK]);
@@ -122,6 +126,10 @@ pub async fn dump_slot(slot: usize) {
             let n = BLOCK.min(len - start);
             let block: &[u8] = match src {
                 None => &header[start..start + n],
+                Some(p) if !READ_DMA => {
+                    slots::invalidate(slot, p as usize - base as usize + start, n);
+                    unsafe { core::slice::from_raw_parts(p.add(start), n) }
+                }
                 Some(p) => {
                     if !dma_read(unsafe { p.add(start) }, dst, n).await {
                         crate::println!("#X {slot} DMA read failed");
