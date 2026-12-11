@@ -1,0 +1,8 @@
+# Host tool: builds for the PC (the parent .cargo/config.toml targets the ESP32-P4).
+[build]
+target = "x86_64-unknown-linux-gnu"
+
+# The parent's `build-std = ["core", "alloc"]` is inherited (arrays merge): build std too, or the
+# sysroot's std and the rebuilt alloc clash.
+[unstable]
+build-std = ["std", "panic_abort"]

@@ -1,0 +1,43 @@
+[package]
+name = "cell-edgels"
+version = "0.1.0"
+authors = ["Massimiliano Mantione <massimiliano.mantione@gmail.com>"]
+edition = "2021"
+rust-version = "1.88"
+
+[[bin]]
+name = "cell-edgels"
+path = "src/main.rs"
+harness = false
+test = false
+bench = false
+
+[dependencies]
+esp-hal = { version = "1.2.3", features = ["esp32p4", "unstable", "log-04"] }
+esp-bootloader-esp-idf = { version = "0.6", features = ["esp32p4"] }
+esp-alloc = { version = "0.11", features = ["esp32p4"] }
+esp-rtos = { version = "0.4", features = ["esp32p4", "embassy"] }
+embassy-executor = { version = "0.10" }
+embassy-time = { version = "0.5" }
+embassy-sync = { version = "0.7" }
+embassy-futures = "0.1"
+static_cell = "2"
+critical-section = "1"
+log = "0.4"
+libm = "0.2"
+
+[profile.release]
+opt-level = "s"
+debug = 2         # symbols only: they are not flashed
+codegen-units = 1
+
+[profile.dev]
+opt-level = "s"   # unoptimized code is far too slow for 232 fps (and the stacks are sized for -Os)
+debug = 2
+
+# esp-hal supports only ESP32-P4 rev >= v3.0; this board has a rev v1.3. `./vendor.sh` puts
+# patched copies of these crates in vendor/ (see patches/ and README.md).
+[patch.crates-io]
+esp-hal = { path = "vendor/esp-hal-1.2.3" }
+esp-sync = { path = "vendor/esp-sync-0.3.0" }
+esp-rom-sys = { path = "vendor/esp-rom-sys-0.1.5" }
