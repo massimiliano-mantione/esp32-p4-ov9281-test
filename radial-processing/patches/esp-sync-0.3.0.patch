@@ -1,0 +1,24 @@
+--- a/src/raw.rs
++++ b/src/raw.rs
+@@ -35,7 +35,9 @@
+     #[inline]
+     unsafe fn enter(&self) -> RestoreState {
+         cfg_select! {
+-            esp32p4 => {
++            // P4 rev < v3 patch: no Zcmp, and no `mintthresh` CSR (illegal instruction): use the
++            // plain RISC-V path below.
++            any() => {
+                 // TODO: any with zcmp
+                 // ESP32-P4 (v3.2/ECO7 etc.) Zcmp hardware bug workaround (IDF-14279 / DIG-661):
+                 // Clearing mstatus.mie alone does not fully mask CLIC interrupts -- an
+@@ -96,7 +98,9 @@
+         let token = token.inner();
+ 
+         cfg_select! {
+-            esp32p4 => {
++            // P4 rev < v3 patch: no Zcmp, and no `mintthresh` CSR (illegal instruction): use the
++            // plain RISC-V path below.
++            any() => {
+                 if (token & 0b1000) != 0 {
+                     unsafe {
+                         riscv::interrupt::enable();

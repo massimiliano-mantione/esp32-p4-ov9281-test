@@ -1,0 +1,113 @@
+--- a/src/interrupt/riscv/clic.rs
++++ b/src/interrupt/riscv/clic.rs
+@@ -75,7 +75,9 @@
+ 
+ /// Returns the current run level (the level below which interrupts are masked).
+ pub(crate) fn mil() -> usize {
+-    mintstatus::read().mil()
++    // P4 rev < v3 patch: `mil` reads back shifted left by one bit (observed: an interrupt whose
++    // level byte is 0x3F reports 0x7F); undo the shift. Interrupt dispatch does not rely on this.
++    mintstatus::read().mil() >> 1
+ }
+ 
+ pub(super) fn current_runlevel() -> u8 {
+@@ -105,9 +107,28 @@
+     }
+ }
+ 
++// P4 rev < v3 patch: the CLIC of rev < v3 silicon is non-standard (ESP-IDF
++// soc/esp32p4/include/soc/interrupt_reg.h and riscv/include/riscv/csr_clic.h,
++// CONFIG_ESP32P4_SELECTS_REV_LESS_V3): the interrupt threshold is the upper byte (bits 31:24,
++// CLIC_CPU_INT_THRESH) of the memory-mapped CLIC_INT_THRESH_REG (each core sees its own at the
++// same address) instead of the `mintthresh` CSR, and `mintstatus` is CSR 0x346 instead of 0xFB1.
+ mod mintthresh {
+-    riscv::read_csr_as_usize!(0x347);
+-    riscv::write_csr_as_usize!(0x347);
++    const CLIC_INT_THRESH_REG: *mut u32 = (0x2080_0000 + 0x8) as *mut u32;
++    const CLIC_CPU_INT_THRESH_S: u32 = 24;
++
++    #[inline]
++    pub fn read() -> usize {
++        unsafe { (CLIC_INT_THRESH_REG.read_volatile() >> CLIC_CPU_INT_THRESH_S) as usize & 0xff }
++    }
++
++    #[inline]
++    pub unsafe fn write(bits: usize) {
++        unsafe {
++            CLIC_INT_THRESH_REG.write_volatile(((bits & 0xff) as u32) << CLIC_CPU_INT_THRESH_S);
++            // The new threshold only takes effect once the write is done: a read forces it.
++            CLIC_INT_THRESH_REG.read_volatile();
++        }
++    }
+ }
+ 
+ mod mintstatus {
+@@ -119,7 +140,7 @@
+         }
+     riscv::read_only_csr! {
+         /// `mintstatus` register
+-        Mintstatus: 0xfb1,
++        Mintstatus: 0x346, // P4 rev < v3 patch (standard CLIC: 0xfb1)
+         mask: usize::MAX,
+     }
+     riscv::read_only_csr_field! {
+--- a/src/interrupt/riscv.rs
++++ b/src/interrupt/riscv.rs
+@@ -605,7 +605,11 @@
+ 
+         cfg_select! {
+             interrupt_controller = "clic" => {
+-                let prio = cpu_int::current_runlevel();
++                // P4 rev < v3 patch: `mintstatus.mil` reads back shifted left by one bit on this
++                // silicon (an interrupt configured at 0x3F reports 0x7F), so the level derived from
++                // it (`current_runlevel()`) matches no handler and the level interrupt re-enters
++                // forever. Use the priority configured for the CPU interrupt being taken instead.
++                let prio = cpu_intr.level() as u8;
+                 let mcause = riscv::register::mcause::read();
+             }
+             _ => {
+--- a/src/interrupt/software.rs
++++ b/src/interrupt/software.rs
+@@ -104,13 +104,40 @@
+             _ => {
+                 crate::interrupt::free(|| {
+                     reg.write(|w| w.cpu_intr().set_bit());
+-                    // Wait for the interrupt to actually take effect.
+-                    while !self.is_pending() {}
++                    // Patch (multi-core race, seen on the P4): wait for the interrupt to take
++                    // effect only if it is routed to this core. One routed to the other core can
++                    // be taken and reset there before this core ever reads it as pending, and
++                    // this loop then never ends, with interrupts disabled (esp-rtos waking a task
++                    // on the other core froze both cores).
++                    if self.routed_to_current_core() {
++                        while !self.is_pending() {}
++                    } else {
++                        _ = reg.read();
++                    }
+                 });
+             }
+         }
+     }
+ 
++    #[cfg(riscv)]
++    fn routed_to_current_core(&self) -> bool {
++        cfg_select! {
++            feature = "rt" => {
++                let interrupt;
++                for_each_sw_interrupt! {
++                    (all $( ($n:literal, $interrupt_name:ident, $f:ident) ),*) => {
++                        interrupt = match NUM {
++                            $($n => Interrupt::$interrupt_name,)*
++                            _ => unreachable!(),
++                        };
++                    };
++                }
++                crate::interrupt::mapped_to_raw(Cpu::current(), interrupt as u32).is_some()
++            }
++            _ => true,
++        }
++    }
++
+     #[cfg(riscv)]
+     fn is_pending(&self) -> bool {
+         let interrupt;
