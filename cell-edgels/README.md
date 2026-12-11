@@ -74,8 +74,46 @@ Cost on the whole 448x400 frame, cache-hot (360 MHz):
     PIE `vmin/vmax`;
   - an inlined candidate body made the compiler spill the scan loop's registers on every word.
 
-Not done yet: the slice pipeline (`src/main.rs` still runs the binned-rects encoder and edge
-detector), restricting the pass to the ring area, chaining edgels into segments.
+## 3. In the slice pipeline (`src/cell_frame.rs`, `PIPELINE` in `src/main.rs`)
+
+`PIPELINE = Pipeline::Cells` (default; `Rects` = the binned-rects pipeline, unchanged):
+- **Camera core:** at each frame's start, the thresholds come from the previous complete
+  frame's tile stats (after a dropped frame the last thresholds stay; the first frame has none:
+  no edgels). Each 16-row slice runs 4 block rows of the cell pass as soon as it lands, over the
+  whole 448x400 window. The rect encoder is reduced to one dummy 8x8 rectangle that never runs
+  (the frame state still needs one), and its self-test, benchmarks and edge detector are skipped.
+- **Output per frame (`CellOut`, 47 KB, double-buffered):** the edgel map, the non-black bitmap of
+  the whole frame (1 bit per pixel, px >= tn, one u16 per 4x4 block, bit c*4 + r), the black
+  count of every block (0..16), and the thresholds used.
+- **Hand-off:** lock-free with generations, like `edge_task`'s jobs; core 0 has one frame period
+  to read a buffer.
+- **Core 0:** `cells_task` sums per-kind edgel counts and all-black / no-black blocks, then runs the
+  robot step (latency statistics as before).
+- **Slots:** a processed capture saves the `CellOut` as is (`proc_format` 1 in the header).
+  `tools/slots.py analyze` checks it against `cellref` on the saved raw frame, with the board's
+  own thresholds, and writes `*_cells.png` (overlay), `*_notblack.png` (the bitmap) and
+  `*_blackcount.png`.
+
+Measured, 448x400 at 137 fps (desk scene with a monitor, ~1650 candidates per frame):
+
+| | value |
+|---|---|
+| frames | all processed, none dropped or torn; core 0 gets every frame, none abandoned |
+| camera core, cell pass | 3.31 ms/frame = 49% load (blocks 524k cycles, prefilter 43k, candidates 607k) |
+| thresholds at frame start | <= 0.14 ms |
+| last slice -> processed | avg 0.27 ms |
+| core 0 summary | 0.93 ms/frame (scalar scans of the maps, report statistics only) |
+| live check | 3 raw + processed frames x 3 runs: bit-exact (edgels, bitmap, counts, stats) |
+
+- **Slower than the spike:**
+  - blocks 524k vs 375k cycles: the slices arrive cold (just written by DMA);
+  - ~370 cycles per candidate vs ~330, and this scene has twice the candidates.
+  - Tables in RAM: no gain here either.
+- **Moved to core 0:** counting all-black / no-black blocks at frame end (0.43 ms of the camera
+  core).
+
+Not done yet: restricting the pass to the ring area (~1/3 of the pixels), chaining edgels into
+segments, opponent "clouds" from the non-black map.
 
 ---
 

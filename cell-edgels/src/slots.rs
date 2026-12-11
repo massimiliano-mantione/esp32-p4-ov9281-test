@@ -66,7 +66,10 @@ pub struct SlotHeader {
     pub exposure_lines: u32,
     pub sensor_gain: u8,
     pub n_rects: u8,
-    pub _pad: [u8; 2],
+    /// Format of the processed area: 0 = the rectangles' 16 bpp outputs, 1 = a cell frame
+    /// (`cell_frame::CellOut`).
+    pub proc_format: u8,
+    pub _pad: u8,
     /// The encoder's kernel parameters for this frame (`rects::reference_pixel` decodes with them):
     /// K, C1, C2, K, C1, C2, OFF, SC, 1024, 2048.
     pub params: [i16; 16],
@@ -103,7 +106,8 @@ impl SlotHeader {
             exposure_lines: 0,
             sensor_gain: 0,
             n_rects: 0,
-            _pad: [0; 2],
+            proc_format: 0,
+            _pad: 0,
             params: [0; 16],
             raw_offset: 0,
             raw_bytes: 0,

@@ -10,7 +10,12 @@ camera pipeline). README.md's first sections describe this experiment: read them
 - Board code: `src/cells.rs` (no_std, core only), kernels `asm/cells_pie.S` (in build.rs's list).
   `spike_cells` checks scalar + PIE against the vectors and prints cycles per phase.
 - In-block bit order is column-major (bit c*4 + r): the PIE kernel's natural order.
-- `src/main.rs` still runs the binned-rects encoder + edge detector (not integrated yet).
+- `PIPELINE` in main.rs: `Cells` (default) runs the cell pass on each slice (`src/cell_frame.rs`:
+  camera-core `CellState`, double-buffered `CellOut` handed to core 0's `cells_task`); `Rects`
+  is the old encoder + edge detector. In Cells mode the encoder holds one dummy rect, never run.
+- `CellOut` is saved as is in processed slots (`proc_format` 1): keep `tools/slots.py
+  decode_cells` in step with its layout. `slots.py analyze` checks live frames vs cellref.
+- Avoid per-frame scalar scans of whole maps on the camera core (0.4 ms each): do them on core 0.
 - Spike flashing (~650 KB) needs ~40 s: give run.sh >= 90 s.
 
 ---

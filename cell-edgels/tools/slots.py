@@ -26,11 +26,11 @@ import numpy as np
 # Slot header (src/slots.rs, repr(C), little-endian)
 # ---------------------------------------------------------------------------------------------
 
-HEADER_FMT_V1 = "<IHBBIIIIIHHhhHHIBB2x16hIIII"
+HEADER_FMT_V1 = "<IHBBIIIIIHHhhHHIBBBx16hIIII"
 HEADER_FMT = HEADER_FMT_V1 + "II"  # version 2: + edges_offset, edges_bytes
 HEADER_FIELDS = (
     "magic version kind flags capture index frame t_first_us t_last_us width height x_shift "
-    "y_shift hts vts exposure_lines sensor_gain n_rects params raw_offset raw_bytes proc_offset "
+    "y_shift hts vts exposure_lines sensor_gain n_rects proc_format params raw_offset raw_bytes proc_offset "
     "proc_bytes edges_offset edges_bytes"
 ).split()
 # results::Edge (repr(C), 20 bytes)
@@ -350,6 +350,69 @@ def derivative_noise(fc, flat, h, say):
             f"compand to q = {list(q)} (knee {p[0]}, fine {p[1]}, coarse {p[2]})")
 
 
+# ---------------------------------------------------------------------------------------------
+# Cell frames (proc_format 1: src/cell_frame.rs CellOut), checked against tools/cellref.py
+# ---------------------------------------------------------------------------------------------
+
+def decode_cells(proc):
+    """CellOut bytes -> dict (see src/cell_frame.rs for the layout)."""
+    b = np.asarray(proc).tobytes()
+    magic, bw, bh, tx, ty, edgels, prefilter, centroid, frame, t_last, busy_us = struct.unpack_from("<11I", b)
+    assert magic == 0x314C4543, "not a cell frame"
+    es = ((bw - 1) + 3) // 4 * 4
+    cs = (bw + 15) // 16 * 16 + 16
+    mt = 16 * 16  # MAX_TX * MAX_TY
+    o = 48
+    th = [np.frombuffer(b, np.uint8, mt, o + k * mt)[:tx * ty].reshape(ty, tx).astype(np.int32) for k in range(3)]
+    o += 3 * mt
+    count = np.frombuffer(b, np.uint8, cs * bh, o).reshape(bh, cs)[:, :bw]
+    o += cs * bh
+    notblack = np.frombuffer(b, "<u2", bw * bh, o).reshape(bh, bw)
+    o += 2 * bw * bh
+    emap = np.frombuffer(b, np.uint8, es * (bh - 1), o).reshape(bh - 1, es)[:, :bw - 1]
+    return dict(bw=bw, bh=bh, tx=tx, ty=ty, edgels=edgels, prefilter=prefilter, centroid=centroid, frame=frame,
+                busy_us=busy_us, tb=th[0], tn=th[1] + 1, tw=th[2] + 1,
+                count=count, notblack=notblack, edgel_map=emap)
+
+
+def check_cells(frames, tag, say):
+    """Board cell frames vs cellref on the saved raw frames, with the thresholds the board used."""
+    sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+    import cellref
+    import cells as cells_proto
+    from PIL import Image
+    t = cellref.Tables()
+    bad_total = 0
+    for h, raw, proc in frames:
+        c = decode_cells(proc)
+        c["full_black"], c["no_black"] = int((c["count"] == 16).sum()), int((c["count"] == 0).sum())
+        th = (c["tb"], c["tn"], c["tw"])
+        out, rej, _, stats = cellref.detect(raw, t, th)
+        tb, tn, _ = (cellref.expand_tiles(x, raw.shape) for x in th)
+        pix = raw.astype(np.int32)
+        nb = cellref.block_bits(pix >= tn)
+        cnt = cellref.popcount32(cellref.block_bits(pix < tb))
+        bad = {"edgels": int((out != c["edgel_map"]).sum()), "notblack": int((nb != c["notblack"]).sum()),
+               "count": int((cnt != c["count"]).sum())}
+        same_counts = (stats["edgels"], stats["prefilter"], stats["centroid"]) == (c["edgels"], c["prefilter"], c["centroid"])
+        bad_total += sum(bad.values()) + (not same_counts)
+        kinds = np.bincount(c["edgel_map"].ravel() >> 6, minlength=4)
+        say(f"- frame {c['frame']}: board {c['edgels']} edgels (not-black {kinds[1]}, white-line {kinds[2]}, "
+            f"white-half {kinds[3]}), {c['prefilter']} candidates, cell pass {c['busy_us']} us; blocks all black "
+            f"{c['full_black']}, none black {c['no_black']} of {c['bw'] * c['bh']}; vs cellref on the raw frame "
+            f"with the board's thresholds: differing cells {bad['edgels']}, non-black blocks {bad['notblack']}, "
+            f"block counts {bad['count']}, stats {'same' if same_counts else 'DIFFERENT'}")
+        name = f"{tag}_{h['index']:04}"
+        cells_proto.overlay(raw, c["edgel_map"]).save(name + "_cells.png")
+        # The non-black bitmap (1 bit per pixel) and the per-block black counts, as images.
+        bits = ((c["notblack"][:, :, None] >> np.arange(16)) & 1).astype(np.uint8)  # bit c*4 + r
+        px = bits.reshape(c["bh"], c["bw"], 4, 4).transpose(0, 3, 1, 2).reshape(c["bh"] * 4, c["bw"] * 4)
+        Image.fromarray(px * 255).save(name + "_notblack.png")
+        Image.fromarray((c["count"] * 16).clip(0, 255).astype(np.uint8)).resize(
+            (c["bw"] * 4, c["bh"] * 4), Image.NEAREST).save(name + "_blackcount.png")
+    return bad_total
+
+
 def analyze(out_dir):
     caps = load(out_dir)
     lines = []
@@ -380,14 +443,19 @@ def analyze(out_dir):
         tag = os.path.join(out_dir, f"c{cap:03}")
         if h["raw_bytes"]:
             save_png(tag + "_raw.png", raw, 0, 255)
-        if h["proc_bytes"]:
+        if h["proc_bytes"] and h.get("proc_format") == 1:
+            if h["raw_bytes"]:
+                total_mismatch += check_cells(frames, tag, say)
+            else:
+                say("- cell frames without raw: not checked")
+        elif h["proc_bytes"]:
             save_mosaic_png(tag + "_gray.png", mosaic(h, proc, 2), 0, 15)
             save_mosaic_png(tag + "_dx.png", mosaic(h, proc, 0), -16, 16)
             save_mosaic_png(tag + "_dy.png", mosaic(h, proc, 1), -16, 16)
             dx, dy, gray = decode(proc)
             say(f"- processed: {len(proc)} px; |q(dx)| + |q(dy)| >= 8 at {((abs(dx) + abs(dy)) >= 8).mean() * 100:.1f}% "
                 f"of them; gray histogram {np.bincount(gray, minlength=16).tolist()}")
-        if (h["kind"] & 3) == 3:
+        if (h["kind"] & 3) == 3 and h.get("proc_format", 0) == 0:
             for hh, rr, pp in frames:
                 exp = reference_rects(rr, hh)
                 bad = int((exp != pp).sum())

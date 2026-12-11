@@ -33,6 +33,8 @@
 extern crate alloc;
 
 mod camera;
+mod cell_frame;
+mod cells;
 mod console;
 mod fmath;
 mod dump;
@@ -106,6 +108,18 @@ enum Robot {
     LineFollower,
 }
 const ROBOT: Robot = Robot::Minisumo;
+
+/// What the camera core computes from the slices.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Pipeline {
+    /// The binned-rects pipeline: rectangle encoder (dx/dy/gray), edge detection on core 0.
+    #[allow(dead_code)]
+    Rects,
+    /// Cell edgels over the whole window (`cell_frame.rs`); the rectangle encoder is reduced to
+    /// one dummy 8x8 rectangle and never runs.
+    Cells,
+}
+const PIPELINE: Pipeline = Pipeline::Cells;
 
 /// Output window in binned pixels (width a multiple of 32, so that 16-row slices are whole
 /// 512-byte bursts), centred on the binned image plus the shifts.
@@ -744,6 +758,8 @@ struct FrameState {
 
     /// This frame's description for the edge detection on core 0 (`edge_task.rs`).
     jobs: edge_task::JobWriter,
+    /// The cell pass (`Pipeline::Cells`).
+    cells: Option<alloc::boxed::Box<cell_frame::CellState>>,
 
     want_preview: bool,
     preview: Preview,
@@ -775,7 +791,10 @@ impl FrameState {
         self.poll();
         self.slot = self.capture.begin_frame();
         let kind = if self.slot.is_some() { self.capture.kind } else { 0 };
-        self.encode = kind != KIND_RAW;
+        self.encode = kind != KIND_RAW && self.cells.is_none();
+        if let Some(c) = self.cells.as_mut() {
+            c.start(frame_no);
+        }
         self.copy_us = 0;
 
         self.frames = self.frames.wrapping_add(1);
@@ -798,7 +817,9 @@ impl FrameState {
             h.n_rects = rects.len() as u8;
             h.rects[..rects.len()].copy_from_slice(rects);
             h.raw_bytes = if kind & KIND_RAW != 0 { WIDTH * HEIGHT } else { 0 };
-            h.proc_bytes = if kind & KIND_PROCESSED != 0 { 2 * self.encoder.pixels() as u32 } else { 0 };
+            let proc = if self.cells.is_some() { cell_frame::OUT_BYTES } else { 2 * self.encoder.pixels() };
+            h.proc_bytes = if kind & KIND_PROCESSED != 0 { proc as u32 } else { 0 };
+            h.proc_format = self.cells.is_some() as u8;
         }
         self.encode_us = 0;
         if self.encode {
@@ -840,6 +861,9 @@ impl FrameState {
                 unsafe { ptr::copy_nonoverlapping(pixels.as_ptr(), dst, SLICE_BYTES) };
             }
             self.copy_us += now_us().wrapping_sub(t);
+        }
+        if let Some(c) = self.cells.as_mut() {
+            c.slice(k, pixels);
         }
         if self.encode {
             let t = now_us();
@@ -908,6 +932,23 @@ impl FrameState {
     fn finish(&mut self, ready_at: u32) {
         self.in_progress = false;
         let mut meta = None;
+        if let Some(c) = self.cells.as_mut() {
+            let out = c.finish(ready_at);
+            PROCESSED.fetch_add(1, SeqCst);
+            ENCODE_US.fetch_add(out.busy_us, SeqCst);
+            if let Some(slot) = self.slot.filter(|_| self.header.kind & KIND_PROCESSED != 0) {
+                // Copied by DMA: the buffer is rewritten two frames later only.
+                let t = now_us();
+                let dst = unsafe { slots::ptr(slot).add(slots::proc_offset()) };
+                if COPY_DMA {
+                    camera::cache_writeback(out.bytes().as_ptr(), cell_frame::OUT_BYTES);
+                    self.copier.submit(out.bytes().as_ptr(), dst, cell_frame::OUT_BYTES, None);
+                } else {
+                    unsafe { ptr::copy_nonoverlapping(out.bytes().as_ptr(), dst, cell_frame::OUT_BYTES) };
+                }
+                self.copy_us += now_us().wrapping_sub(t);
+            }
+        }
         if self.encode {
             if !self.encoder.finish_frame() {
                 return; // cannot happen when all slices were processed
@@ -1516,15 +1557,9 @@ unsafe impl Send for CameraHw {}
 
 /// The camera core: set-up, self-test and benchmark, then the slice loop (never returns unless
 /// the set-up fails or `SWEEP` is on).
-#[embassy_executor::task]
-async fn camera_task(hw: CameraHw, spawner: Spawner) {
-    if let Err(e) = camera_main(hw, spawner).await {
-        log::error!("camera failed: {e}\n{}", esp_alloc::HEAP.stats());
-    }
-}
-
-async fn camera_main(hw: CameraHw, spawner: Spawner) -> Result<(), String> {
-    // ---- Rectangle encoder, self-test, benchmarks ---------------------------------------------
+/// The binned-rects set-up: encoder self-test and benchmarks, the rectangle set, the edge detector
+/// for core 0.
+fn rect_pipeline_setup() -> Result<RectEncoder, String> {
     check_rect_encoder();
     if let Some([bin1, bin2, hpass, encode]) = rects::kernel_cycles(200, now_us, esp_hal::clock::cpu_clock().as_mhz()) {
         log::info!("kernels, cache hot, cycles per 8 output lanes: bin 1 {bin1:.1}, bin 2 {bin2:.1}, horizontal {hpass:.1}, encode {encode:.1}");
@@ -1563,6 +1598,36 @@ async fn camera_main(hw: CameraHw, spawner: Spawner) -> Result<(), String> {
     print_rect_map(&rect_list);
     let label = alloc::format!("{ROBOT:?} {} rectangles, {} px (bin 2 below {BIN2_BELOW_DEG:?} deg, line follower bin {LF_BIN})", rect_list.len(), encoder.pixels());
     benchmark_rect_encoder(&mut encoder, &label);
+    Ok(encoder)
+}
+
+#[embassy_executor::task]
+async fn camera_task(hw: CameraHw, spawner: Spawner) {
+    if let Err(e) = camera_main(hw, spawner).await {
+        log::error!("camera failed: {e}\n{}", esp_alloc::HEAP.stats());
+    }
+}
+
+async fn camera_main(hw: CameraHw, spawner: Spawner) -> Result<(), String> {
+    // ---- Rectangle encoder, self-test, benchmarks (Pipeline::Rects) or the cell pass ------------
+    let (encoder, cells) = if PIPELINE == Pipeline::Cells {
+        // The frame state needs an encoder: one dummy rectangle, never run.
+        let encoder = RectEncoder::new(WIDTH as usize, HEIGHT as usize, &[Rect { x: 64, y: 16, w: 8, h: 8, bin: 1 }])?;
+        let free = esp_alloc::HEAP.free();
+        let cells = cell_frame::CellState::new();
+        log::info!(
+            "cell pipeline: {}x{} cells over the whole {WIDTH}x{HEIGHT} window, output {} B x 2, {} B of heap \
+             (free before {free} B, now {} B)",
+            cell_frame::BW - 1,
+            cell_frame::BH - 1,
+            cell_frame::OUT_BYTES,
+            cell_frame::CellState::memory(),
+            esp_alloc::HEAP.free()
+        );
+        (encoder, Some(cells))
+    } else {
+        (rect_pipeline_setup()?, None)
+    };
 
     // ---- MIPI PHY power, SCCB and sensor ------------------------------------------------------
     let (dref, mul) = camera::ldo_enable(MIPI_PHY_LDO_MV);
@@ -1605,7 +1670,7 @@ async fn camera_main(hw: CameraHw, spawner: Spawner) -> Result<(), String> {
     start_receiver(WIDTH, HEIGHT)?;
 
     // ---- Slot pool ----------------------------------------------------------------------------
-    let proc_bytes = 2 * encoder.pixels();
+    let proc_bytes = if cells.is_some() { cell_frame::OUT_BYTES } else { 2 * encoder.pixels() };
     let n_slots = slots::init(hw.psram_base, hw.psram_size, (WIDTH * HEIGHT) as usize, proc_bytes);
     log::info!(
         "slot pool: {n_slots} slots of {} KB (header {} B, raw {} B, processed {proc_bytes} B) in {} MB of PSRAM",
@@ -1643,6 +1708,7 @@ async fn camera_main(hw: CameraHw, spawner: Spawner) -> Result<(), String> {
         copy_us: 0,
         copier: Copier::new(),
         jobs: edge_task::JobWriter::new(),
+        cells,
         want_preview: false,
         preview: Preview::new(),
     });
@@ -1881,7 +1947,11 @@ async fn main(spawner: Spawner) {
     enable_pie();
     static EDGE_EXECUTOR: StaticCell<InterruptExecutor<3>> = StaticCell::new();
     let edges = EDGE_EXECUTOR.init(InterruptExecutor::new(p.FROM_CPU_INTR3)).start(esp_hal::interrupt::Priority::Priority1);
-    edges.spawn(edge_task::edge_task().expect("edge task"));
+    if PIPELINE == Pipeline::Cells {
+        edges.spawn(cell_frame::cells_task().expect("cells task"));
+    } else {
+        edges.spawn(edge_task::edge_task().expect("edge task"));
+    }
     if let Some(at) = CAPTURE_TEST {
         spawner.spawn(capture_test(at).expect("capture test"));
     }
@@ -1956,6 +2026,35 @@ async fn report_loop() -> ! {
             },
             if lag_min != u32::MAX { alloc::format!(" | moves applied after {lag_min}..{lag_max_moves} frames") } else { String::new() }
         );
+        if PIPELINE == Pipeline::Cells {
+            use cell_frame as cf;
+            let n = cf::PUBLISHED.swap(0, SeqCst);
+            let per = |a: &AtomicU32| a.swap(0, SeqCst) / n.max(1);
+            let kinds: [u32; 4] = core::array::from_fn(|k| per(&cf::KINDS[k]));
+            log::info!(
+                "  cells: {n} frames to core 0 ({} abandoned) | per frame: edgels {} (not-black {}, white-line {}, \
+                 white-half {}), candidates {}, centroid passed {}, blocks all black {} / none black {} of {} \
+                 | camera core {} us/frame (max {}; kcycles blocks {}, prefilter {}, candidates {}), thresholds max {} us \
+                 | core 0 {} us/frame",
+                cf::ABANDONED.swap(0, SeqCst),
+                kinds[1] + kinds[2] + kinds[3],
+                kinds[1],
+                kinds[2],
+                kinds[3],
+                per(&cf::PREFILTER),
+                per(&cf::CENTROID),
+                per(&cf::FULL_BLACK),
+                per(&cf::NO_BLACK),
+                cf::BW * cf::BH,
+                cf::PASS_US.swap(0, SeqCst) / processed.max(1),
+                cf::PASS_US_MAX.swap(0, SeqCst),
+                cf::PHASES[0].swap(0, SeqCst) / processed.max(1) / 1000,
+                cf::PHASES[1].swap(0, SeqCst) / processed.max(1) / 1000,
+                cf::PHASES[2].swap(0, SeqCst) / processed.max(1) / 1000,
+                cf::THRESH_US.swap(0, SeqCst),
+                per(&cf::CORE0_US),
+            );
+        }
         let mode = match MODE.load(SeqCst) {
             0 => "process",
             2 => "capture raw",
