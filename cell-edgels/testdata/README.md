@@ -10,3 +10,6 @@ Camera with the provisional (non-fisheye) lens, minisumo settings (HTS 728, VTS 
 | dump11a | minisumo arena from above, lamp reflection on the floor, desk around it |
 | dump8f | minisumo arena at an angle, partly occluded, desk and cables |
 | dump7a, dump7e, dump7f, dump7h | a monitor with text, a bright lamp |
+
+`synth/`: synthetic fisheye frames copied from `../radial-processing/testdata/synth` (made by
+`tools/fisheye_sim.py`: dohyo, desk, opponent box, two noise draws per scene; `<scene>.json` = truth).

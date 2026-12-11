@@ -34,6 +34,7 @@ extern crate alloc;
 
 mod camera;
 mod cell_frame;
+mod cellrays;
 mod cells;
 mod console;
 mod fmath;
@@ -2053,6 +2054,33 @@ async fn report_loop() -> ! {
                 cf::PHASES[2].swap(0, SeqCst) / processed.max(1) / 1000,
                 cf::THRESH_US.swap(0, SeqCst),
                 per(&cf::CORE0_US),
+            );
+            let hits: [u32; 4] = core::array::from_fn(|k| per(&cf::RAYS_HITS[k]));
+            let last: [u32; 3] = core::array::from_fn(|k| cf::RAYS_LAST[k].load(SeqCst));
+            log::info!(
+                "  rays: per frame {} us (max {}), hits edgel {} cell {} contact {} none {}, RANSAC in {} frames, \
+                 dohyo in {} frames, spans {} per 100 frames | last: {}, {} of {} floor ends on it, {}",
+                per(&cf::RAYS_US),
+                cf::RAYS_US_MAX.swap(0, SeqCst),
+                hits[1],
+                hits[2],
+                hits[3],
+                hits[0],
+                cf::RAYS_RANSAC.swap(0, SeqCst),
+                cf::RAYS_DOHYO.swap(0, SeqCst),
+                cf::RAYS_SPANS.swap(0, SeqCst) * 100 / n.max(1),
+                if last[0] == 0x8000_8000 {
+                    String::from("no dohyo")
+                } else {
+                    alloc::format!("dohyo centre at x {} y {} mm", last[0] as u16 as i16, (last[0] >> 16) as u16 as i16)
+                },
+                last[1] & 0xffff,
+                last[1] >> 16,
+                if last[2] == 0 {
+                    String::from("no obstacle")
+                } else {
+                    alloc::format!("first obstacle rays {}..{} nearest {} mm", last[2] & 0xff, (last[2] >> 8) & 0xff, last[2] >> 16)
+                },
             );
         }
         let mode = match MODE.load(SeqCst) {

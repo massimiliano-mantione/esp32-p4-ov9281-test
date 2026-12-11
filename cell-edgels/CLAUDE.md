@@ -17,6 +17,14 @@ camera pipeline). README.md's first sections describe this experiment: read them
   decode_cells` in step with its layout. `slots.py analyze` checks live frames vs cellref.
 - Avoid per-frame scalar scans of whole maps on the camera core (0.4 ms each): do them on core 0.
 - Spike flashing (~650 KB) needs ~40 s: give run.sh >= 90 s.
+- Cell rays (README sections 4-5): `tools/cellrays.py` = prototype, `tools/cellraysref.py` = the
+  spec (search decisions exact, radii/fit f32 vs f64). `cellraysref.py export` regenerates
+  `src/cellrays_tables.rs` (do not edit) and the `scratchpad/vectors/rays_*` vectors that
+  `spike_cellrays` embeds. Board: `src/cellrays.rs` (search + fit + spans, core 0), run by
+  `cells_task` each frame (prior = last centre; report line `rays:`). Synthetic fisheye frames
+  in `testdata/synth/` (`tools/fisheye_sim.py`, same lens/robot model: keep the constants in step
+  with ../radial-processing and `ring_geometry()`).
+- Building all bins needs both exports (`cellref.py export`, `cellraysref.py export`).
 
 ---
 

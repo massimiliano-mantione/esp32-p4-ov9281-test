@@ -22,6 +22,7 @@ use core::task::Poll;
 
 use embassy_sync::waitqueue::AtomicWaker;
 
+use crate::cellrays::{self, Interp};
 use crate::cells::{self, BlockRow, CellCounts, Thresholds, TileStats};
 use crate::results::FrameResult;
 use crate::robot;
@@ -37,6 +38,7 @@ pub const ES: usize = (BW - 1).next_multiple_of(4);
 /// Stride of the black-count rows: BW rounded up to 16, plus the 16 bytes `cand_pie` reads past.
 pub const CS: usize = BW.next_multiple_of(16) + 16;
 const BLOCK_ROWS_PER_SLICE: usize = SLICE_ROWS / 4;
+const _: () = assert!(ES == cellrays::ES && CS == cellrays::CS && BH - 1 == cellrays::EM_ROWS);
 const _: () = assert!(WIDTH as usize % cells::TILE == 0 && SLICE_ROWS % 4 == 0 && HEIGHT as usize % 4 == 0);
 
 pub const MAGIC: u32 = 0x314C_4543; // "CEL1"
@@ -113,6 +115,17 @@ pub static KINDS: [AtomicU32; 4] = [const { AtomicU32::new(0) }; 4];
 pub static FULL_BLACK: AtomicU32 = AtomicU32::new(0);
 pub static NO_BLACK: AtomicU32 = AtomicU32::new(0);
 pub static CORE0_US: AtomicU32 = AtomicU32::new(0);
+/// Core-0 cell rays (`cellrays.rs`): time of search + fit (us, sum and max), frames that needed
+/// RANSAC, frames with a dohyo, hits per kind and obstacle spans (sums), the last frame's result.
+pub static RAYS_US: AtomicU32 = AtomicU32::new(0);
+pub static RAYS_US_MAX: AtomicU32 = AtomicU32::new(0);
+pub static RAYS_RANSAC: AtomicU32 = AtomicU32::new(0);
+pub static RAYS_DOHYO: AtomicU32 = AtomicU32::new(0);
+pub static RAYS_HITS: [AtomicU32; 4] = [const { AtomicU32::new(0) }; 4];
+pub static RAYS_SPANS: AtomicU32 = AtomicU32::new(0);
+/// Last frame: dohyo centre (robot frame, mm, i16 x | y << 16; 0x8000_8000 = none), inliers |
+/// floor points << 16, first span (a0 | a1 << 8 | nearest mm << 16; 0 = none).
+pub static RAYS_LAST: [AtomicU32; 3] = [const { AtomicU32::new(0) }; 3];
 /// Camera-core cycles per phase (blocks, prefilter, candidates), summed over frames.
 pub static PHASES: [AtomicU32; 3] = [const { AtomicU32::new(0) }; 3];
 
@@ -283,6 +296,14 @@ pub async fn cells_task() {
     let mut logic = robot::Logic::new();
     let mut done_gen = 0u32;
     let mut seq = 0u32;
+    // SAFETY: all-zero is a valid Interp except `centre`, written right after.
+    let mut it: alloc::boxed::Box<Interp> = unsafe {
+        let p = alloc::alloc::alloc_zeroed(core::alloc::Layout::new::<Interp>()) as *mut Interp;
+        assert!(!p.is_null(), "out of memory for the cell rays");
+        core::ptr::addr_of_mut!((*p).centre).write(None);
+        alloc::boxed::Box::from_raw(p)
+    };
+    let mut prior: Option<(f32, f32)> = None;
     loop {
         // The newest complete buffer not seen yet.
         let pick = poll_fn(|cx| {
@@ -320,10 +341,38 @@ pub async fn cells_task() {
         }
         let (frame, t_last, edgels) = (o.frame, o.t_last_slice_us, o.edgels);
         let (prefilter, centroid) = (o.prefilter, o.centroid);
+        // Cell rays: the search reads the buffer (before the generation check), the fit does not.
+        let t_rays = crate::now_us();
+        cellrays::search(&o.edgel_map, &o.count, &mut it.hits);
         if GENS[k].load(SeqCst) != gen {
             ABANDONED.fetch_add(1, SeqCst);
             continue;
         }
+        cellrays::fit(prior, &mut it);
+        prior = it.centre;
+        let rays_us = crate::now_us().wrapping_sub(t_rays);
+        RAYS_US.fetch_add(rays_us, SeqCst);
+        RAYS_US_MAX.fetch_max(rays_us, SeqCst);
+        RAYS_RANSAC.fetch_add(it.ransac as u32, SeqCst);
+        RAYS_DOHYO.fetch_add(it.centre.is_some() as u32, SeqCst);
+        RAYS_SPANS.fetch_add(it.nspans as u32, SeqCst);
+        let mut hk = [0u32; 4];
+        for h in &it.hits {
+            hk[h.kind as usize] += 1;
+        }
+        for (a, &v) in RAYS_HITS.iter().zip(&hk) {
+            a.fetch_add(v, SeqCst);
+        }
+        let c = it.centre.map_or(0x8000_8000, |(x, y)| (x as i16 as u16 as u32) | ((y as i16 as u16 as u32) << 16));
+        RAYS_LAST[0].store(c, SeqCst);
+        RAYS_LAST[1].store(it.inliers as u32 | (it.npts as u32) << 16, SeqCst);
+        let sp = if it.nspans > 0 {
+            let s0 = it.spans[0];
+            s0.a0 as u32 | (s0.a1 as u32) << 8 | ((s0.nearest as u32).min(0xffff)) << 16
+        } else {
+            0
+        };
+        RAYS_LAST[2].store(sp, SeqCst);
         for (a, &v) in KINDS.iter().zip(&kinds) {
             a.fetch_add(v, SeqCst);
         }

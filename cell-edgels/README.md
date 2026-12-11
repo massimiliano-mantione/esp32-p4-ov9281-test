@@ -115,6 +115,111 @@ Measured, 448x400 at 137 fps (desk scene with a monitor, ~1650 candidates per fr
 Not done yet: restricting the pass to the ring area (~1/3 of the pixels), chaining edgels into
 segments, opponent "clouds" from the non-black map.
 
+## 4. Radial search over cells, dohyo fit, opponent (`tools/cellrays.py`)
+
+The interpretation of `../radial-processing` (rays from the image centre, RANSAC circle of
+known radius, obstacle spans) run on the cell output instead of a polar resampling: the rays
+walk the **edgel map** and the **block black counts** that `CellOut` already holds. To keep the
+comparison fair, the lens/robot model, the synthetic frames (`testdata/synth/`, copied with
+`tools/fisheye_sim.py`) and the fit/span code are radial-processing's, unchanged.
+
+- `python3 tools/cellrays.py [--rays N] geometry`; `python3 tools/cellrays.py run <png>...
+  [--offset fine|byte] [--coarse fine|mid] [--bias PX] [--lag]`: overlays and top views in
+  `scratchpad/cellrays/`, fit and spans vs the truth.
+- **Ray LUT:** per ray the cells whose centres are nearest to the ray, from 5 px beyond the
+  robot's shadow to the radius of 1000 mm of floor, duplicates removed. 256 rays: 5-28 cells
+  per ray (16 on average), **4133 u16 = 8.3 KB** (128 rays: 4.1 KB) vs 103 KB for the radial
+  area LUT (one entry per ring pixel).
+- **Search**, per ray, outwards, first event wins:
+  - an edgel whose black side faces the robot (within +-67.5 deg): the floor ends where the
+    edgel's line crosses the ray;
+  - a cell with < 40 black pixels (of 64) and no such edgel: the floor ends in it or in the
+    previous cell. The one whose count is nearer 32 is used, normal = the ray direction;
+  - the first cell already not floor: contact.
+- **Sub-cell position:** the 2-bit offset of the byte is too coarse. `fine` = the position
+  whose ideal black area equals the cell's black count, for its angle: a 16 x 65 table, 1/16 px.
+  The low black threshold (tb = B + 0.25 C) makes the floor end 0.25 px early: a pixel on the
+  edge is black only if more than 75% of it is floor. 0.23-0.31 px was measured; `--bias`
+  subtracts 0.25 px by default.
+- **Opponent:** the gray box sides (45/36 DN) next to the bright border fall between tb and tn,
+  so they give almost no edgels. The rays see them through the black counts ("cell hits",
+  yellow), and the fine count offset puts them within a few mm.
+
+Synthetic scenes, both noise draws (radial-processing's results on the same frames in brackets):
+
+| scene | dohyo centre error | fit rms | opponent span, centre (truth) | nearest (truth face ~) | false spans |
+|---|---|---|---|---|---|
+| centre, opponent 251 mm | 0.5-0.6 mm (0.7-0.8) | 5.4-5.5 (5.0) | 17..44 deg, 30.2 (28.6) [same] | 197-199 mm (~201) [195] | 0 |
+| edge, opponent touching | 0.4-0.6 (0.8-1.0) | 6.1-6.2 (9.5-9.9) | -25..21, -2.1 (-0.3) [-25..20, -2.5] | 108-109 (~111) [108] | 0 |
+| edge facing out, none | 0.1 (0.4) | 6.7-6.8 (7.0) | — | — | 0 |
+| opponent far, 382 mm | 0.4-0.6 (1.9-2.0) | 5.7-5.9 (6.8) | -7..13, 2.8 (2.1) [-8..13, 2.1-2.5] | 310-317 (~332) [321] | 0 |
+
+- Variants: without the bias, the centre errors are 0.6-3.3 mm and the rms 8-11 mm (points
+  ~6 mm inside the circle). With the byte offset, 0.6-2.0 mm and 9-12 mm. With mid-cell
+  coarse hits, the opponent's nearest point is 184 mm instead of 199. With 128 rays the fit is
+  the same (0.7-3.4 mm unbiased) and the spans are coarser. Thresholds from the other frame
+  (`--lag`) change nothing.
+- Caveats: the bias was checked on the synthetic frames only (ideal edges, one contrast; on
+  the board it could come per tile from tb, B and C). The real test frames are not fisheye, so
+  they only show that the search runs on clutter. Like radial, the lamp reflection reads as
+  not floor.
+
+## 5. Cell rays on the board (`src/cellrays.rs`, `spike_cellrays`, core 0 in the pipeline)
+
+The spec is `tools/cellraysref.py`. Its search decisions (hit kind and cell per ray) are
+integer and table-driven; the radii and the fit are f32 on the board, f64 on the host.
+`cellraysref.py export` writes `src/cellrays_tables.rs`:
+- the LUT, 8.3 KB;
+- per ray: the first LUT entry, the inward-angle mask, the inward angle and the image direction;
+- the offset table, i8 in 1/16 px;
+- the floor distance per 1/8 px of radius;
+- the contact distances.
+
+It also writes 5 vectors to `scratchpad/vectors/rays_*`: 4 synthetic frames and dump11a. Each
+holds the cell output in `CellOut`'s layout plus the expected hits, fit and spans. The fit and
+spans are radial-processing's (deterministic xorshift RANSAC, 64 pairs, here scoring every 2nd
+point), plus one change: Gauss-Newton stops after a step under 0.05 mm (6 steps at most).
+From the prior that cut the fit from ~0.45 to ~0.18 ms, with the same results.
+
+`spike_cellrays` (`scratchpad/run.sh spike_cellrays <log> 60`) on all 5 vectors:
+- search: kinds and cells identical, radii within 1.5e-5 px;
+- fit: centre, inliers and spans as the host's. **MATCH**.
+
+Costs at 360 MHz, warm (the first search runs cold: 1.7 ms once, then 0.14-0.27 ms):
+
+| frame | search | fit from scratch (RANSAC) | fit from the prior | search + fit from the prior |
+|---|---|---|---|---|
+| centre, opponent | 271 us | 1496 us | 184 us | 460 us |
+| edge, opponent touching | 214 | 1248 | 171 | 390 |
+| far opponent | 266 | 1546 | 184 | 455 |
+| edge facing out | 205 | 1494 | 166 | 376 |
+| dump11a (real) | 136 | 584 | 110 | 250 |
+
+- Search: ~200-270 cycles per ray, ~10-20 cells visited per ray. Unchecked indexing of the LUT
+  and maps saved 30%.
+- Radial-processing on core 0, from its README: levels 0.45 ms plus a fit of 1.9-3.1 ms from
+  scratch or 0.35-0.95 ms from the prior. Its camera core also spends 4.4-4.6 ms per frame;
+  the cell pass takes 2.7-3.3 ms.
+- RANSAC scoring costs ~37 cycles per point test (dependent f32 latency): it only runs when the
+  prior is lost.
+
+**Pipeline:** `cells_task` on core 0, per frame:
+- `cellrays::search` on the published `CellOut`, before the generation check, since it reads
+  the buffer;
+- then `fit`, with the previous frame's centre as the prior;
+- statistics and the last result go to the report's `rays:` line.
+
+Live, 33 s, current (non-fisheye) lens on a desk scene with no arena (236 of 256 rays start on
+non-floor):
+- 137 fps; none dropped, torn or abandoned;
+- rays 134-145 us per frame (max 1233 us once). RANSAC ran every frame because there is never
+  a dohyo, so the prior never holds;
+- core 0 1.08 ms per frame in total, of which ~0.93 ms is the old statistics scan;
+- camera core 2.7 ms per frame, load 41%.
+
+Not checked live: the board's hits against the spec on a saved frame. The spike checks the code
+on the same input, and the live `CellOut` was already bit-exact with cellref (section 3).
+
 ---
 
 # OV9281 binned, racing the beam, rectangular outputs, PSRAM slots, Embassy (ESP32-P4 rev v1.3)
